@@ -306,20 +306,14 @@ def decrypt_channel_message(ciphertext: bytes, cipher_mac: bytes, channel_secret
         channel_secret: Channel secret key (16 bytes for AES-128)
 
     Returns:
-        Tuple of (timestamp, message_text, mac_valid). Failed verification
-        leaves timestamp and text unset. An unchecked MAC is None.
+        Tuple of (timestamp, message_text, mac_valid). Unverified data is
+        returned for RX_LOG correlation. An unchecked MAC is None.
     """
     mac_valid = None
     try:
-        # Verify the MAC. Channels can share the 1-byte channel hash, so a
-        # mismatch means this is not the channel's key: decrypting anyway
-        # would return garbage and stop the caller from trying the next
-        # channel. (HMAC pads the 16-byte secret with zeros, the same key
-        # the firmware uses, so real packets pass.)
         expected_mac = hmac.new(channel_secret, ciphertext, hashlib.sha256).digest()[:2]
         mac_valid = hmac.compare_digest(expected_mac, cipher_mac)
-        if not mac_valid:
-            _LOGGER.debug("HMAC verification failed for channel message")
+        if len(ciphertext) < AES.block_size:
             return None, None, mac_valid
 
         # Decrypt using AES-128 ECB
@@ -335,6 +329,44 @@ def decrypt_channel_message(ciphertext: bytes, cipher_mac: bytes, channel_secret
     except Exception as ex:
         _LOGGER.debug(f"Error decrypting channel message: {ex}")
         return None, None, mac_valid
+
+
+def _decrypt_group_text(channels_info, channel_hash, ciphertext, cipher_mac, parsed, path):
+    """Prefer a verified channel, keeping the first decode as a legacy fallback."""
+    fallback = None
+    for idx, info in channels_info.items():
+        secret = info.get("channel_secret")
+        if not secret:
+            continue
+        if isinstance(secret, str):
+            try:
+                secret = bytes.fromhex(secret)
+            except ValueError:
+                continue
+        if hashlib.sha256(secret).digest()[0] != channel_hash:
+            continue
+
+        timestamp, text, valid = decrypt_channel_message(ciphertext, cipher_mac, secret)
+        if timestamp is None or text is None:
+            continue
+        candidate = {
+            "channel_idx": idx,
+            "channel_name": info.get("channel_name", f"Channel {idx}"),
+            "timestamp": timestamp,
+            "text": text,
+            "decrypted": True,
+            "mac_valid": valid,
+            "path_len": parsed["path_len"],
+            "path": path,
+            "channel_hash": parsed["channel_hash"],
+            "path_hash_size": parsed["path_hash_size"],
+        }
+        if valid:
+            return candidate
+        if fallback is None:
+            fallback = candidate
+
+    return fallback or parsed
 
 
 def parse_and_decrypt_rx_log(payload: Any, channels_info: dict[int, dict]) -> dict[str, Any]:
@@ -397,47 +429,10 @@ def parse_and_decrypt_rx_log(payload: Any, channels_info: dict[int, dict]) -> di
             except ValueError:
                 return result
 
-            for channel_idx, channel_info in channels_info.items():
-                channel_secret = channel_info.get("channel_secret")
-                if not channel_secret:
-                    continue
-
-                if isinstance(channel_secret, str):
-                    channel_secret = bytes.fromhex(channel_secret)
-
-                expected_hash_byte = hashlib.sha256(channel_secret).digest()[0]
-
-                if expected_hash_byte == chan_hash_byte:
-                    try:
-                        ciphertext = bytes.fromhex(crypted_hex)
-                        cipher_mac = bytes.fromhex(cipher_mac_hex)
-                    except ValueError:
-                        continue
-
-                    timestamp, message_text, mac_valid = decrypt_channel_message(ciphertext, cipher_mac, channel_secret)
-                    if mac_valid is not None:
-                        result["mac_valid"] = mac_valid
-
-                    if timestamp is not None and message_text is not None:
-                        result = {
-                            "channel_idx": channel_idx,
-                            "channel_name": channel_info.get("channel_name", f"Channel {channel_idx}"),
-                            "timestamp": timestamp,
-                            "text": message_text,
-                            "decrypted": True,
-                            "mac_valid": mac_valid,
-                            "path_len": path_len,
-                            "path": path,
-                            "channel_hash": chan_hash_hex,
-                            "path_hash_size": path_hash_size,
-                        }
-                        _LOGGER.debug(
-                            "Decrypted RX_LOG via SDK fields for channel %d: %s",
-                            channel_idx, message_text[:50],
-                        )
-                        break
-
-            return result
+            return _decrypt_group_text(
+                channels_info, chan_hash_byte, bytes.fromhex(crypted_hex),
+                bytes.fromhex(cipher_mac_hex), result, path,
+            )
 
         # Fallback: parse from raw payload bytes when SDK pre-parsed fields are absent.
         # TC_FLOOD (route_type 0) and TC_DIRECT (route_type 3) carry a 4-byte transport
@@ -509,39 +504,9 @@ def parse_and_decrypt_rx_log(payload: Any, channels_info: dict[int, dict]) -> di
         cipher_mac = group_payload[1:3]
         ciphertext = group_payload[3:]
 
-        for channel_idx, channel_info in channels_info.items():
-            channel_secret = channel_info.get("channel_secret")
-            if not channel_secret:
-                continue
-
-            if isinstance(channel_secret, str):
-                channel_secret = bytes.fromhex(channel_secret)
-
-            expected_hash_byte = hashlib.sha256(channel_secret).digest()[0]
-
-            if expected_hash_byte == channel_hash_byte:
-                timestamp, message_text, mac_valid = decrypt_channel_message(ciphertext, cipher_mac, channel_secret)
-                if mac_valid is not None:
-                    result["mac_valid"] = mac_valid
-
-                if timestamp is not None and message_text is not None:
-                    result = {
-                        "channel_idx": channel_idx,
-                        "channel_name": channel_info.get("channel_name", f"Channel {channel_idx}"),
-                        "timestamp": timestamp,
-                        "text": message_text,
-                        "decrypted": True,
-                        "mac_valid": mac_valid,
-                        "path_len": hop_count,
-                        "path": path_data.hex(),
-                        "channel_hash": f"{channel_hash_byte:02x}",
-                        "path_hash_size": path_hash_size,
-                    }
-                    _LOGGER.debug(
-                        "Decrypted RX_LOG via raw parse for channel %d: %s",
-                        channel_idx, message_text[:50],
-                    )
-                    break
+        return _decrypt_group_text(
+            channels_info, channel_hash_byte, ciphertext, cipher_mac, result, path_data.hex(),
+        )
 
     except Exception as ex:
         _LOGGER.debug("Error parsing/decrypting RX_LOG: %s", ex)

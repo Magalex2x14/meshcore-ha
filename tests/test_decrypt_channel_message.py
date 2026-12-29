@@ -14,7 +14,7 @@ Notes on known gaps vs firmware:
 - The 2-byte MAC: firmware uses the 32-byte channel.secret (the 16-byte
   secret followed by zeros) as the HMAC key. HMAC pads keys shorter than its
   block with zeros, so the 16-byte secret gives the same MAC; a mismatch
-  means the wrong channel key and decrypt_channel_message returns (None, None, False).
+  can indicate a wrong key or a corrupted packet.
 """
 import importlib.util
 import os
@@ -105,10 +105,10 @@ class TestDecryptChannelMessage:
             _, text, _ = decrypt_channel_message(ciphertext, mac, _KEY)
             assert text == "test", f"failed with flags=0x{flags:02x}"
 
-    def test_wrong_key_returns_none(self):
+    def test_wrong_key_fails_mac(self):
         ciphertext, mac = _encrypt(1_748_000_000, flags=0, text="secret")
         wrong_key = bytes(16)  # all zeros
-        assert decrypt_channel_message(ciphertext, mac, wrong_key) == (None, None, False)
+        assert decrypt_channel_message(ciphertext, mac, wrong_key)[2] is False
 
     def test_mac_matches_firmware_32_byte_key(self):
         """The firmware's zero-padded 32-byte key gives the same MAC as the 16-byte secret."""
@@ -173,7 +173,22 @@ class TestChannelHashCollision:
                 result = _module.parse_and_decrypt_rx_log(payload, channels)
                 assert result["mac_valid"] is valid
                 assert result["path"] == "ab"
-                if not valid:
-                    assert "text" not in result
-                    assert "channel_idx" not in result
+                assert result["decrypted"] is True
+                assert result["timestamp"] == 1_794_347_255
+                assert result["text"].startswith("message spa")
+                assert result["channel_idx"] == 11
                 assert "mac_valid" not in _module.parse_and_decrypt_rx_log(payload, {})
+
+    def test_collision_prefers_verified_key_then_first_decode(self):
+        channels = {9: {"channel_secret": _EMERGENCY}, 11: {"channel_secret": _CS}}
+        for valid, key, idx in [(True, _CS, 11), (False, _EMERGENCY, 9)]:
+            packet = self._packet(key, 1_794_347_255, "ahoj")
+            if not valid:
+                packet["cipher_mac"] = f"{int(packet['cipher_mac'], 16) ^ 1:04x}"
+            raw = "1501ab" + packet["chan_hash"] + packet["cipher_mac"] + packet["crypted"]
+            for payload in (packet, {"raw_hex": raw}):
+                result = _module.parse_and_decrypt_rx_log(payload, channels)
+                assert result["mac_valid"] is valid
+                assert result["channel_idx"] == idx
+                assert result["timestamp"] == 1_794_347_255
+                assert result["text"] == "ahoj"
