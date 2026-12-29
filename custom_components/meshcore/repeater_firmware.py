@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import copy
 import logging
 import re
 
@@ -13,7 +12,9 @@ from homeassistant.helpers import device_registry as dr
 
 from meshcore.events import EventType
 
-from .const import CONF_REPEATER_SUBSCRIPTIONS, DOMAIN
+from .config import Settings
+from .const import DOMAIN
+from .utils import find_device
 
 _LOGGER = logging.getLogger(__name__)
 # CommonCLI formats `ver` as "<firmware> (Build: <date>)".
@@ -26,14 +27,17 @@ class RepeaterFirmwareRefreshError(Exception):
 
 
 async def async_query_repeater_firmware(
-    meshcore,
+    session,
     pubkey_prefix: str,
     *,
     password: str | None = None,
     timeout: float = 15,
 ) -> str:
     """Query one repeater's firmware version."""
-    contact = meshcore.get_contact_by_key_prefix(pubkey_prefix)
+    if not session.connected:
+        raise RepeaterFirmwareRefreshError("MeshCore device is not connected")
+
+    contact = session.contact_by_prefix(pubkey_prefix)
     if not contact:
         raise RepeaterFirmwareRefreshError("repeater contact was not found")
 
@@ -43,7 +47,7 @@ async def async_query_repeater_firmware(
 
     if password is not None:
         try:
-            login_result = await meshcore.commands.send_login_sync(contact, password)
+            login_result = await session.login(contact, password)
         except Exception as ex:
             raise RepeaterFirmwareRefreshError("failed to log in to repeater") from ex
         if not login_result:
@@ -61,14 +65,14 @@ async def async_query_repeater_firmware(
         elif _VERSION_REPLY_PATTERN.fullmatch(text):
             response_future.set_result(event)
 
-    subscription = meshcore.dispatcher.subscribe(
+    unsubscribe = session.subscribe(
         EventType.CONTACT_MSG_RECV,
         _handle_response,
         attribute_filters={"pubkey_prefix": target_prefix},
     )
     try:
         try:
-            send_result = await meshcore.commands.send_cmd(contact, "ver")
+            send_result = await session.exchange("send_cmd", contact, "ver")
         except Exception as ex:
             raise RepeaterFirmwareRefreshError("failed to send version command") from ex
 
@@ -80,7 +84,7 @@ async def async_query_repeater_firmware(
         except TimeoutError as ex:
             raise RepeaterFirmwareRefreshError("timed out waiting for version reply") from ex
     finally:
-        subscription.unsubscribe()
+        unsubscribe()
 
     if message is None or getattr(message, "type", None) != EventType.CONTACT_MSG_RECV:
         raise RepeaterFirmwareRefreshError("timed out waiting for version reply")
@@ -99,27 +103,32 @@ def async_save_repeater_firmware_version(
     pubkey_prefix: str,
     version: str,
 ) -> bool:
-    """Save a repeater version in config and its device-registry entry."""
-    new_data = copy.deepcopy(dict(config_entry.data))
-    repeaters = new_data.get(CONF_REPEATER_SUBSCRIPTIONS, [])
-    repeater = next(
-        (item for item in repeaters if item.get("pubkey_prefix") == pubkey_prefix),
-        None,
-    )
-    if repeater is None:
+    """Record a repeater version in runtime state and its device registry entry.
+
+    The version is an observation of the mesh, so it is never written into the
+    config entry: doing that used to reload the whole entry and reset the
+    traffic budget and every node's schedule.
+    """
+    coordinator = hass.data.get(DOMAIN, {}).get(config_entry.entry_id)
+    if coordinator is None:
+        return False
+    if not any(
+        repeater.pubkey_prefix == pubkey_prefix
+        for repeater in Settings.from_entry(config_entry).repeaters
+    ):
         return False
 
     device_registry = dr.async_get(hass)
-    identifier = (DOMAIN, f"{config_entry.entry_id}_repeater_{pubkey_prefix}")
-    device = device_registry.async_get_device(identifiers={identifier})
+    device = find_device(
+        hass, config_entry.entry_id, f"{config_entry.entry_id}_repeater_{pubkey_prefix}"
+    )
     if not device:
         raise RepeaterFirmwareRefreshError(
             "repeater device-registry entry was not found"
         )
 
-    repeater["firmware_version"] = version
+    coordinator.set_repeater_firmware(pubkey_prefix, version)
     device_registry.async_update_device(device.id, sw_version=version)
-    hass.config_entries.async_update_entry(config_entry, data=new_data)
 
     return True
 
@@ -127,16 +136,17 @@ def async_save_repeater_firmware_version(
 async def async_refresh_repeater_firmware(
     hass: HomeAssistant,
     config_entry: ConfigEntry,
-    meshcore,
+    session,
     pubkey_prefix: str,
     *,
     timeout: float = 15,
 ) -> str:
     """Query and persist one configured repeater's firmware version."""
-    if not any(
-        repeater.get("pubkey_prefix") == pubkey_prefix
-        for repeater in config_entry.data.get(CONF_REPEATER_SUBSCRIPTIONS, [])
-    ):
+    configured = Settings.from_entry(config_entry).repeaters
+    repeater = next(
+        (item for item in configured if item.pubkey_prefix == pubkey_prefix), None
+    )
+    if repeater is None:
         raise RepeaterFirmwareRefreshError("repeater is no longer configured")
 
     refresh_key = (config_entry.entry_id, pubkey_prefix)
@@ -145,15 +155,10 @@ async def async_refresh_repeater_firmware(
 
     _ACTIVE_REFRESHES.add(refresh_key)
     try:
-        repeater = next(
-            repeater
-            for repeater in config_entry.data.get(CONF_REPEATER_SUBSCRIPTIONS, [])
-            if repeater.get("pubkey_prefix") == pubkey_prefix
-        )
         version = await async_query_repeater_firmware(
-            meshcore,
+            session,
             pubkey_prefix,
-            password=repeater.get("password", ""),
+            password=repeater.password,
             timeout=timeout,
         )
         if not async_save_repeater_firmware_version(

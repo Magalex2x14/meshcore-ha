@@ -12,8 +12,6 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import (
-    CONF_CLI_CONSOLE_ENABLED,
-    CONF_REPEATER_SUBSCRIPTIONS,
     DOMAIN,
     ENTITY_DOMAIN_BUTTON,
     SERVICE_EXECUTE_COMMAND_UI,
@@ -22,9 +20,15 @@ from .repeater_firmware import (
     RepeaterFirmwareRefreshError,
     async_refresh_repeater_firmware,
 )
+from .traffic import OP_FIRMWARE, classify_lane
 from .utils import format_entity_id
 
 _LOGGER = logging.getLogger(__name__)
+
+
+def build_repeater_buttons(coordinator, repeater: dict) -> list[ButtonEntity]:
+    """Build a tracked repeater's buttons, for setup and for a live add."""
+    return [MeshCoreRepeaterFirmwareRefreshButton(coordinator, repeater)]
 
 
 async def async_setup_entry(
@@ -33,15 +37,17 @@ async def async_setup_entry(
     """Set up MeshCore button entities from a config entry."""
     coordinator = hass.data[DOMAIN][entry.entry_id]
 
+    # Kept so a repeater added to a loaded entry gets its button without a reload.
+    coordinator.button_add_entities = async_add_entities
+
+    settings = coordinator.settings
     entities: list[ButtonEntity] = []
-    if entry.data.get(CONF_CLI_CONSOLE_ENABLED, False):
+    if settings.cli_console_enabled:
         entities.append(MeshCoreCLIRunButton(coordinator))
         entities.append(MeshCoreCLIClearButton(coordinator))
 
-    entities.extend(
-        MeshCoreRepeaterFirmwareRefreshButton(coordinator, repeater)
-        for repeater in entry.data.get(CONF_REPEATER_SUBSCRIPTIONS, [])
-    )
+    for repeater in settings.repeater_records:
+        entities.extend(build_repeater_buttons(coordinator, repeater))
 
     if entities:
         async_add_entities(entities)
@@ -141,15 +147,19 @@ class MeshCoreRepeaterFirmwareRefreshButton(CoordinatorEntity, ButtonEntity):
 
     async def async_press(self) -> None:
         """Query the repeater and persist its reported firmware version."""
-        meshcore = self.coordinator.api.mesh_core
-        if not meshcore:
+        if not self.coordinator.api.connected:
             raise HomeAssistantError("MeshCore device is not connected")
+
+        contact = self.coordinator.api.contact_by_prefix(self.pubkey_prefix)
+        self.coordinator.require_mesh_budget(
+            classify_lane(OP_FIRMWARE, contact), contact
+        )
 
         try:
             await async_refresh_repeater_firmware(
                 self.hass,
                 self.coordinator.config_entry,
-                meshcore,
+                self.coordinator.api,
                 self.pubkey_prefix,
             )
         except RepeaterFirmwareRefreshError as ex:

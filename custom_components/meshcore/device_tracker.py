@@ -3,11 +3,10 @@ from __future__ import annotations
 
 import logging
 import time
+from collections.abc import Callable
 from datetime import datetime
 from functools import partial
-from typing import Any, Dict
-from meshcore import EventType
-from meshcore.events import Event
+from typing import Any
 
 from homeassistant.components.device_tracker import TrackerEntity
 from homeassistant.components.device_tracker.const import SourceType
@@ -15,16 +14,22 @@ from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .const import DOMAIN, CONF_REPEATER_SUBSCRIPTIONS, CONF_TRACKED_CLIENTS
-from .utils import (
-    sanitize_name, 
-    format_entity_id, 
-    build_device_name, 
-    get_device_model, 
-    build_device_id,
-    extract_pubkey_hex,
-)
+from meshcore import EventType
+from meshcore.events import Event
+
 from . import MeshCoreDataUpdateCoordinator
+from .const import DOMAIN
+from .utils import (
+    build_device_id,
+    build_device_name,
+    extract_pubkey_hex,
+    format_entity_id,
+    get_device_model,
+    is_valid_position,
+    sanitize_name,
+    telemetry_pubkey_prefix,
+    via_companion,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -37,17 +42,13 @@ class DeviceTrackerManager:
         self.async_add_entities = async_add_entities
         self.discovered_trackers = {}  # Track discovered device trackers by unique key
         
-    async def setup_gps_listener(self):
-        """Set up the GPS telemetry event listener."""
-        if not self.coordinator.api.mesh_core:
-            _LOGGER.warning("No MeshCore instance available for GPS device tracker setup")
-            return
-            
-        self.coordinator.api.mesh_core.subscribe(
-            EventType.TELEMETRY_RESPONSE,
-            self._handle_gps_telemetry_event
+    def setup_gps_listener(self) -> Callable[[], None]:
+        """Subscribe to telemetry for GPS discovery; returns the remover."""
+        unsubscribe = self.coordinator.api.subscribe(
+            EventType.TELEMETRY_RESPONSE, self._handle_gps_telemetry_event
         )
         _LOGGER.debug("GPS device tracker manager initialized")
+        return unsubscribe
         
     async def _handle_gps_telemetry_event(self, event: Event):
         """Handle incoming telemetry events and discover new GPS trackers."""
@@ -57,7 +58,7 @@ class DeviceTrackerManager:
             _LOGGER.debug("No LPP data in telemetry event")
             return
 
-        pubkey_prefix = event.payload.get("pubkey_prefix", "")
+        pubkey_prefix = telemetry_pubkey_prefix(event)
         lpp_data = event.payload.get("lpp", [])
         
         # If no pubkey_prefix, this might be self telemetry
@@ -85,6 +86,12 @@ class DeviceTrackerManager:
         if not isinstance(gps_value, dict) or "latitude" not in gps_value or "longitude" not in gps_value:
             _LOGGER.warning(f"Invalid GPS data format: {gps_value}")
             return
+
+        # An LPP coordinate decodes to anything up to +/-838.8607, and one
+        # out-of-range position breaks the Home Assistant map card.
+        if not is_valid_position(gps_value["latitude"], gps_value["longitude"]):
+            _LOGGER.debug("Ignoring out-of-range GPS position from %s: %s", pubkey_prefix, gps_value)
+            return
             
         tracker_key = f"{pubkey_prefix}_gps"
         
@@ -103,10 +110,10 @@ class DeviceTrackerManager:
             
         tracker.update_gps_location(gps_value)
                 
-    def _get_node_info(self, pubkey_prefix: str) -> Dict[str, Any]:
+    def _get_node_info(self, pubkey_prefix: str) -> dict[str, Any]:
         """Get node information for smart naming."""
         # Check if this is a tracked repeater
-        repeater_subscriptions = self.coordinator.config_entry.data.get(CONF_REPEATER_SUBSCRIPTIONS, [])
+        repeater_subscriptions = self.coordinator.settings.repeater_records
         for repeater in repeater_subscriptions:
             if repeater.get("pubkey_prefix", "").startswith(pubkey_prefix):
                 return {
@@ -116,7 +123,7 @@ class DeviceTrackerManager:
                 }
                 
         # Check if this is a tracked client
-        tracked_clients = self.coordinator.config_entry.data.get(CONF_TRACKED_CLIENTS, [])
+        tracked_clients = self.coordinator.settings.client_records
         for client in tracked_clients:
             if client.get("pubkey_prefix", "").startswith(pubkey_prefix):
                 return {
@@ -140,7 +147,7 @@ class DeviceTrackerManager:
             contact_pubkey = extract_pubkey_hex(contact)
             if contact_pubkey.startswith(pubkey_prefix):
                 return {
-                    "name": contact.get("name", f"Node {pubkey_prefix[:6]}"),
+                    "name": contact.get("adv_name") or f"Node {pubkey_prefix[:6]}",
                     "type": "contact",
                     "pubkey_prefix": contact_pubkey
                 }
@@ -159,7 +166,7 @@ class MeshCoreGPSTracker(CoordinatorEntity, TrackerEntity):
         self,
         coordinator: MeshCoreDataUpdateCoordinator,
         pubkey_prefix: str,
-        node_info: Dict[str, Any],
+        node_info: dict[str, Any],
     ) -> None:
         """Initialize the GPS tracker."""
         super().__init__(coordinator)
@@ -174,9 +181,9 @@ class MeshCoreGPSTracker(CoordinatorEntity, TrackerEntity):
         self._attr_unique_id = f"{coordinator.config_entry.entry_id}_{pubkey_prefix}_gps_tracker"
         
         if node_type == "root":
-            device_name = "meshcore"
+            device_name = full_pubkey[:6]
             entity_key = "gps"
-            self.entity_id = format_entity_id("device_tracker", device_name, entity_key)
+            self.entity_id = format_entity_id("device_tracker", device_name, entity_key, sanitize_name(node_name))
         else:
             device_name = pubkey_prefix[:10]
             entity_key = "gps"
@@ -194,7 +201,11 @@ class MeshCoreGPSTracker(CoordinatorEntity, TrackerEntity):
             name=device_name,
             manufacturer="MeshCore",
             model=device_model,
-            via_device=(DOMAIN, coordinator.config_entry.entry_id) if node_type != "root" else None,
+            **(
+                via_companion(coordinator.hass, coordinator.config_entry.entry_id)
+                if node_type != "root"
+                else {}
+            ),
         )
         
         self._latitude = None
@@ -203,7 +214,7 @@ class MeshCoreGPSTracker(CoordinatorEntity, TrackerEntity):
         self._last_updated = None
         self._gps_accuracy = None
         
-    def update_gps_location(self, gps_data: Dict[str, Any]):
+    def update_gps_location(self, gps_data: dict[str, Any]):
         """Update GPS location from telemetry data."""
         self._latitude = gps_data.get("latitude")
         self._longitude = gps_data.get("longitude")
@@ -246,7 +257,7 @@ class MeshCoreGPSTracker(CoordinatorEntity, TrackerEntity):
         return time.time() - self._last_updated < timeout
         
     @property
-    def extra_state_attributes(self) -> Dict[str, Any]:
+    def extra_state_attributes(self) -> dict[str, Any]:
         """Return additional state attributes."""
         attributes = {
             "pubkey_prefix": self.pubkey_prefix,
@@ -267,5 +278,5 @@ async def async_setup_entry(hass, config_entry, async_add_entities):
     """Set up MeshCore device tracker from a config entry."""
     coordinator = hass.data[DOMAIN][config_entry.entry_id]
     tracker_manager = DeviceTrackerManager(coordinator, async_add_entities)
-    await tracker_manager.setup_gps_listener()
+    config_entry.async_on_unload(tracker_manager.setup_gps_listener())
     coordinator.device_tracker_manager = tracker_manager

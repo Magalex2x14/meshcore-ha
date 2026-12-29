@@ -5,13 +5,12 @@ import logging
 import time
 from collections.abc import Callable
 from datetime import datetime
-from typing import Any, Dict
+from typing import Any
 
-from meshcore.events import EventType
-
-from homeassistant.components.binary_sensor import BinarySensorEntity, BinarySensorDeviceClass
+from homeassistant.components.binary_sensor import BinarySensorDeviceClass, BinarySensorEntity
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity import DeviceInfo, EntityCategory
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import (
@@ -19,31 +18,31 @@ from homeassistant.helpers.update_coordinator import (
     DataUpdateCoordinator,
 )
 
+from meshcore.events import EventType
+
 from .const import (
-    CONF_SELF_DIAGNOSTICS_ENABLED,
+    CHANNEL_PREFIX,
+    CONTACT_SUFFIX,
     DOMAIN,
     ENTITY_DOMAIN_BINARY_SENSOR,
     MESSAGES_SUFFIX,
-    CHANNEL_PREFIX,
-    CONTACT_SUFFIX,
+    MODE_DATA_ONLY,
+    MODE_OFF,
     ONLINE_SUFFIX,
     SELF_DIAG_ERR_CAD_TIMEOUT,
     SELF_DIAG_ERR_POOL_FULL,
     SELF_DIAG_ERR_RX_TIMEOUT,
-    MODE_DATA_ONLY,
-    MODE_OFF,
-    get_contact_discovery_mode,
     NodeType,
+    get_contact_discovery_mode,
 )
+from .logbook import handle_channel_message as log_channel_message
+from .logbook import handle_contact_message as log_contact_message
+from .logbook import handle_outgoing_message
 from .utils import (
-    format_entity_id,
     extract_channel_idx,
+    format_entity_id,
+    is_valid_position,
     sanitize_name,
-)
-from .logbook import (
-    handle_channel_message as log_channel_message, 
-    handle_contact_message as log_contact_message,
-    handle_outgoing_message
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -105,7 +104,7 @@ def create_contact_sensor(coordinator, contact: dict):
 
 @callback
 def handle_contacts_update(event, coordinator, async_add_entities):
-    """Process contacts update from mesh_core."""
+    """Process contacts update from the radio session."""
     if not event or not hasattr(event, "payload") or not event.payload:
         return
 
@@ -150,8 +149,8 @@ def handle_contact_message(event, coordinator, async_add_entities):
         
     _LOGGER.debug(f"Received contact message event: {event}")
     
-    # Skip if we don't have meshcore
-    if not coordinator.api.mesh_core:
+    # Skip if we don't have a live link
+    if not coordinator.api.connected:
         return
     
     # Extract pubkey_prefix from the event payload
@@ -161,25 +160,31 @@ def handle_contact_message(event, coordinator, async_add_entities):
     # Add contact to logbook
     if pubkey_prefix not in coordinator.tracked_contacts:
         # Get contact information from MeshCore
-        contact = coordinator.api.mesh_core.get_contact_by_key_prefix(pubkey_prefix)
-        if not contact:
-            return
-            
-        contact_name = contact.get("adv_name", "Unknown")
-        
-        # Create message entity for this contact
-        message_entity = MeshCoreMessageEntity(
-            coordinator, pubkey_prefix, f"{contact_name} Messages", 
-            public_key=pubkey_prefix
-        )
-        
-        # Track this contact
-        coordinator.tracked_contacts.add(pubkey_prefix)
-        
-        # Add the entity
-        _LOGGER.info(f"Adding message entity for {contact_name} after receiving message")
-        async_add_entities([message_entity])
-        
+        contact = coordinator.api.contact_by_prefix(pubkey_prefix)
+        if contact:
+            contact_name = contact.get("adv_name", "Unknown")
+
+            # Create message entity for this contact
+            message_entity = MeshCoreMessageEntity(
+                coordinator, pubkey_prefix, f"{contact_name} Messages",
+                public_key=pubkey_prefix
+            )
+
+            # Track this contact
+            coordinator.tracked_contacts.add(pubkey_prefix)
+
+            # Add the entity
+            _LOGGER.info(f"Adding message entity for {contact_name} after receiving message")
+            async_add_entities([message_entity])
+        else:
+            # A sender this node has no contact for gets no conversation entity,
+            # but the message is still published: dropping it silently loses the
+            # only record that someone reached us.
+            _LOGGER.info(
+                "Message from unknown sender %s: event only, no entity",
+                (pubkey_prefix or "")[:6],
+            )
+
     # Log message to the logbook
     log_contact_message(event, coordinator)
 
@@ -191,8 +196,8 @@ async def handle_channel_message(event, coordinator, async_add_entities):
 
     _LOGGER.debug(f"Received channel message event: {event}")
 
-    # Skip if we don't have meshcore
-    if not coordinator.api.mesh_core:
+    # Skip if we don't have a live link
+    if not coordinator.api.connected:
         return
 
     # Extract channel_idx from the event payload
@@ -225,6 +230,19 @@ async def handle_channel_message(event, coordinator, async_add_entities):
      # Log message to the logbook
     await log_channel_message(event, coordinator)
 
+
+def build_node_online_sensors(
+    coordinator, node_config: dict, node_type: str
+) -> list[BinarySensorEntity]:
+    """Build one tracked node's online sensor, for setup and for a live add.
+
+    A record without a pubkey prefix names no node, so it gets no entity.
+    """
+    if not node_config.get("pubkey_prefix"):
+        return []
+    return [MeshCoreDeviceOnlineBinarySensor(coordinator, node_config, node_type)]
+
+
 async def async_setup_entry(
     hass: HomeAssistant, entry: ConfigEntry, async_add_entities: AddEntitiesCallback
 ) -> None:
@@ -239,9 +257,6 @@ async def async_setup_entry(
     # Store callback so services (e.g. add_contact) can create binary sensors dynamically
     coordinator.binary_sensor_async_add_entities = async_add_entities
 
-    # Set up event listeners
-    listeners = []
-    
     # Create event handlers
     @callback
     def contacts_event_handler(event):
@@ -255,31 +270,16 @@ async def async_setup_entry(
     async def channel_message_handler(event):
         await handle_channel_message(event, coordinator, async_add_entities)
     
-    # Subscribe to events directly from mesh_core
-    if coordinator.api.mesh_core:
-        # Contact discovery for diagnostic entities (both CONTACTS and NEW_CONTACT events)
-        listeners.append(coordinator.api.mesh_core.subscribe(
-            EventType.CONTACTS,
-            contacts_event_handler
-        ))
+    # Subscribe through the session so the handlers survive a reconnect
+    session = coordinator.api
+    for event_type, handler in (
+        (EventType.CONTACTS, contacts_event_handler),
+        (EventType.NEW_CONTACT, contacts_event_handler),
+        (EventType.CONTACT_MSG_RECV, contact_message_handler),
+        (EventType.CHANNEL_MSG_RECV, channel_message_handler),
+    ):
+        entry.async_on_unload(session.subscribe(event_type, handler))
 
-        listeners.append(coordinator.api.mesh_core.subscribe(
-            EventType.NEW_CONTACT,
-            contacts_event_handler
-        ))
-
-        # Message events to create entities on first message
-        listeners.append(coordinator.api.mesh_core.subscribe(
-            EventType.CONTACT_MSG_RECV,
-            contact_message_handler
-        ))
-
-        # Channel message events
-        listeners.append(coordinator.api.mesh_core.subscribe(
-            EventType.CHANNEL_MSG_RECV,
-            channel_message_handler
-        ))
-        
     # Create sensors for any existing contacts (including discovered ones loaded from storage)
     existing_contacts = coordinator.get_all_contacts()
     if existing_contacts:
@@ -295,27 +295,38 @@ async def async_setup_entry(
         if contact_entities:
             async_add_entities(contact_entities)
 
-    mqtt_uploader = getattr(coordinator, "mqtt_uploader", None)
-    if mqtt_uploader:
-        mqtt_entities = [
-            MeshCoreMqttBrokerConnectionBinarySensor(coordinator, broker.number, broker.server)
-            for broker in mqtt_uploader.get_brokers()
-        ]
-        if mqtt_entities:
-            async_add_entities(mqtt_entities)
+    mqtt_broker_numbers: set[int] = set()
+
+    @callback
+    def add_mqtt_sensors() -> None:
+        uploader = getattr(coordinator, "mqtt_uploader", None)
+        if uploader is None:
+            return
+        entities = []
+        for broker in uploader.get_brokers():
+            if broker.number not in mqtt_broker_numbers:
+                mqtt_broker_numbers.add(broker.number)
+                entities.append(
+                    MeshCoreMqttBrokerConnectionBinarySensor(coordinator, broker.number, broker.server)
+                )
+        if entities:
+            async_add_entities(entities)
+
+    entry.async_on_unload(async_dispatcher_connect(
+        hass, f"meshcore_mqtt_uploaders_changed_{entry.entry_id}", add_mqtt_sensors
+    ))
+    add_mqtt_sensors()
 
     # Create online status binary sensors for managed devices
     online_entities = []
     for repeater_config in coordinator._tracked_repeaters:
-        if repeater_config.get("pubkey_prefix"):
-            online_entities.append(
-                MeshCoreDeviceOnlineBinarySensor(coordinator, repeater_config, "repeater")
-            )
+        online_entities.extend(
+            build_node_online_sensors(coordinator, repeater_config, "repeater")
+        )
     for client_config in coordinator._tracked_clients:
-        if client_config.get("pubkey_prefix"):
-            online_entities.append(
-                MeshCoreDeviceOnlineBinarySensor(coordinator, client_config, "client")
-            )
+        online_entities.extend(
+            build_node_online_sensors(coordinator, client_config, "client")
+        )
     if online_entities:
         async_add_entities(online_entities)
 
@@ -323,7 +334,7 @@ async def async_setup_entry(
     # opted in (default off). The STATS_CORE `errors` field is a latching
     # bitmask of radio dispatcher faults; each bit is decoded into its own
     # `problem` binary sensor.
-    if entry.data.get(CONF_SELF_DIAGNOSTICS_ENABLED, False):
+    if coordinator.settings.self_diagnostics_enabled:
         async_add_entities([
             MeshCoreSelfDiagnosticBinarySensor(coordinator, "err_pool_full", SELF_DIAG_ERR_POOL_FULL),
             MeshCoreSelfDiagnosticBinarySensor(coordinator, "err_cad_timeout", SELF_DIAG_ERR_CAD_TIMEOUT),
@@ -389,7 +400,13 @@ async def async_setup_entry(
                     coordinator.tracked_channels.add(channel_idx)
                     _LOGGER.info(f"Adding message entity for channel {channel_idx} after sending message")
                     async_add_entities([channel_entity])
-        
+
+        # A progressive send has only been handed to the radio: its conversation
+        # entity is created above so the UI reacts at once, but the logbook
+        # entry waits for the event that knows how the send ended.
+        if event.data.get("progressive"):
+            return
+
         # Log the message to the logbook using our dedicated handler
         await handle_outgoing_message(event.data, coordinator)
     
@@ -466,7 +483,7 @@ class MeshCoreMessageEntity(CoordinatorEntity, BinarySensorEntity):
         return True
     
     @property
-    def extra_state_attributes(self) -> Dict[str, Any]:
+    def extra_state_attributes(self) -> dict[str, Any]:
         """Return message details as attributes."""
         attributes = {}
         
@@ -513,13 +530,37 @@ class MeshCoreMqttBrokerConnectionBinarySensor(CoordinatorEntity, BinarySensorEn
     async def async_added_to_hass(self) -> None:
         """Register for uploader connection-state callbacks."""
         await super().async_added_to_hass()
+        self.async_on_remove(async_dispatcher_connect(
+            self.hass,
+            f"meshcore_mqtt_uploaders_changed_{self.coordinator.config_entry.entry_id}",
+            self._sync_uploader,
+        ))
+        self._sync_uploader()
+
+    @callback
+    def _sync_uploader(self) -> None:
+        """Follow the current uploader and broker definition after an options edit."""
+        if self._unsubscribe_callback:
+            self._unsubscribe_callback()
+            self._unsubscribe_callback = None
         uploader = getattr(self.coordinator, "mqtt_uploader", None)
-        if not uploader:
-            return
-        self._connected = uploader.is_broker_connected(self._broker_num)
-        self._unsubscribe_callback = uploader.register_connection_state_callback(
-            self._handle_connection_update
-        )
+        self._connected = False
+        if uploader is not None:
+            for broker in uploader.get_brokers():
+                if broker.number == self._broker_num:
+                    self._server = broker.server
+                    self._connected = uploader.is_broker_connected(self._broker_num)
+                    break
+
+            @callback
+            def connection_update(broker_num: int, connected: bool) -> None:
+                # Already queued callbacks can outlive their old subscription.
+                if uploader is getattr(self.coordinator, "mqtt_uploader", None):
+                    self._handle_connection_update(broker_num, connected)
+
+            self._unsubscribe_callback = uploader.register_connection_state_callback(
+                connection_update
+            )
         self.async_write_ha_state()
 
     async def async_will_remove_from_hass(self) -> None:
@@ -546,8 +587,11 @@ class MeshCoreMqttBrokerConnectionBinarySensor(CoordinatorEntity, BinarySensorEn
 
     @property
     def available(self) -> bool:
-        """Return true when uploader object exists."""
-        return getattr(self.coordinator, "mqtt_uploader", None) is not None
+        """Return true when this broker is configured on the current uploader."""
+        uploader = getattr(self.coordinator, "mqtt_uploader", None)
+        return uploader is not None and any(
+            broker.number == self._broker_num for broker in uploader.get_brokers()
+        )
 
     @property
     def is_on(self) -> bool:
@@ -555,7 +599,7 @@ class MeshCoreMqttBrokerConnectionBinarySensor(CoordinatorEntity, BinarySensorEn
         return self._connected
 
     @property
-    def extra_state_attributes(self) -> Dict[str, Any]:
+    def extra_state_attributes(self) -> dict[str, Any]:
         """Return broker context attributes."""
         return {
             "broker_number": self._broker_num,
@@ -641,7 +685,7 @@ class MeshCoreContactDiagnosticBinarySensor(CoordinatorEntity, BinarySensorEntit
     def device_info(self):
         return DeviceInfo(**self.coordinator.device_info)
         
-    def _get_contact_data(self) -> Dict[str, Any]:
+    def _get_contact_data(self) -> dict[str, Any]:
         """Get the data for this contact from the coordinator."""
         # Use O(1) lookup by prefix if we have it
         if self.pubkey_prefix:
@@ -658,7 +702,7 @@ class MeshCoreContactDiagnosticBinarySensor(CoordinatorEntity, BinarySensorEntit
 
         return {}
     
-    def _update_from_contact_data(self, contact: Dict[str, Any]):
+    def _update_from_contact_data(self, contact: dict[str, Any]):
         """Update entity state based on contact data."""
         if not contact:
             return
@@ -713,22 +757,31 @@ class MeshCoreContactDiagnosticBinarySensor(CoordinatorEntity, BinarySensorEntit
         return "fresh" if self.is_on else "stale"
         
     @property
-    def extra_state_attributes(self) -> Dict[str, Any]:
+    def extra_state_attributes(self) -> dict[str, Any]:
         """Return the contact data as attributes."""
         if not self._contact_data:
             return {"status": "unknown"}
             
         attributes = {}
         
-        if self._contact_data.get("adv_lat") and self._contact_data.get("adv_lat") != 0:
-            attributes["latitude"] = self._contact_data["adv_lat"]
-        if self._contact_data.get("adv_lon") and self._contact_data.get("adv_lon") != 0:
-            attributes["longitude"] = self._contact_data["adv_lon"]
+        # One out-of-range position makes the Home Assistant map card fail for
+        # every entity on it. The raw adv_lat/adv_lon are still exposed below.
+        adv_lat = self._contact_data.get("adv_lat") or 0
+        adv_lon = self._contact_data.get("adv_lon") or 0
+        if is_valid_position(adv_lat, adv_lon):
+            if adv_lat != 0:
+                attributes["latitude"] = adv_lat
+            if adv_lon != 0:
+                attributes["longitude"] = adv_lon
         
         # Add all contact properties as attributes
         for key, value in self._contact_data.items():
             attributes[key] = value
-            
+
+        # Route the last advert took (adv_path/adv_path_len/adv_path_time),
+        # tracked by the coordinator from ADVERTISEMENT pushes.
+        attributes.update(self.coordinator.get_advert_path_data(self.public_key))
+
         attributes["pubkey_short"] = self.public_key[:2] if self.public_key else ""
         
         # Get node type string
@@ -821,9 +874,9 @@ class MeshCoreDeviceOnlineBinarySensor(CoordinatorEntity, BinarySensorEntity):
         return (time.time() - last_success) < staleness_window
 
     @property
-    def extra_state_attributes(self) -> Dict[str, Any]:
+    def extra_state_attributes(self) -> dict[str, Any]:
         """Return timing context for the online status."""
-        attrs: Dict[str, Any] = {}
+        attrs: dict[str, Any] = {}
         last_success = self.coordinator._last_successful_request.get(self.pubkey_prefix)
         if last_success is not None:
             attrs["last_successful_request"] = datetime.fromtimestamp(last_success).isoformat()
@@ -881,12 +934,15 @@ class MeshCoreSelfDiagnosticBinarySensor(CoordinatorEntity, BinarySensorEntity):
     async def async_added_to_hass(self) -> None:
         """Subscribe to STATS_CORE and decode this sensor's fault bit."""
         await super().async_added_to_hass()
-        meshcore = self.coordinator.api.mesh_core
 
         def update_flag(event) -> None:
+            if self.hass is None:
+                return
             errors = event.payload.get("errors")
             if isinstance(errors, int):
                 self._attr_is_on = bool(errors & self._bit_mask)
                 self.async_write_ha_state()
 
-        meshcore.dispatcher.subscribe(EventType.STATS_CORE, update_flag)
+        self.async_on_remove(
+            self.coordinator.api.subscribe(EventType.STATS_CORE, update_flag)
+        )

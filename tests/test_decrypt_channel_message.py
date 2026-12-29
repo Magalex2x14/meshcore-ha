@@ -11,11 +11,10 @@ cannot silently slip in a future refactor.
 Notes on known gaps vs firmware:
 - These are synthetic round-trip tests, not captures from a real device
   (firmware contains no hardcoded test vectors).
-- The 2-byte MAC: firmware uses the full 32-byte channel.secret as the
-  HMAC key, which for 128-bit channels is the 16-byte secret followed by
-  zeros. HMAC zero-pads short keys, so the 16-byte secret verifies real
-  firmware MACs (checked against real over-the-air packets).
-  decrypt_channel_message decrypts regardless and reports mac_valid.
+- The 2-byte MAC: firmware uses the 32-byte channel.secret (the 16-byte
+  secret followed by zeros) as the HMAC key. HMAC pads keys shorter than its
+  block with zeros, so the 16-byte secret gives the same MAC; a mismatch
+  means the wrong channel key and decrypt_channel_message returns (None, None, False).
 """
 import importlib.util
 import os
@@ -23,7 +22,6 @@ import struct
 import sys
 from unittest.mock import MagicMock
 
-import pytest
 from Crypto.Cipher import AES
 
 # Stub HA and integration modules that utils.py imports but aren't installed
@@ -68,7 +66,8 @@ def _encrypt(timestamp: int, flags: int, text: str) -> tuple[bytes, bytes]:
     cipher = AES.new(_KEY, AES.MODE_ECB)
     ciphertext = cipher.encrypt(plaintext)
     # MAC is first 2 bytes of HMAC-SHA256 — omit verification path here
-    import hmac as _hmac, hashlib
+    import hashlib
+    import hmac as _hmac
     mac = _hmac.new(_KEY, ciphertext, hashlib.sha256).digest()[:2]
     return ciphertext, mac
 
@@ -109,42 +108,72 @@ class TestDecryptChannelMessage:
     def test_wrong_key_returns_none(self):
         ciphertext, mac = _encrypt(1_748_000_000, flags=0, text="secret")
         wrong_key = bytes(16)  # all zeros
-        ts, text, _ = decrypt_channel_message(ciphertext, mac, wrong_key)
-        # Garbage decrypt — text won't match, but function must not raise
-        assert ts is not None or text is not None or (ts is None and text is None)
+        assert decrypt_channel_message(ciphertext, mac, wrong_key) == (None, None, False)
+
+    def test_mac_matches_firmware_32_byte_key(self):
+        """The firmware's zero-padded 32-byte key gives the same MAC as the 16-byte secret."""
+        import hashlib
+        import hmac as _hmac
+        ciphertext, mac = _encrypt(1_748_000_000, flags=0, text="hello")
+        assert _hmac.new(_KEY + bytes(16), ciphertext, hashlib.sha256).digest()[:2] == mac
 
 
-class TestMacValid:
-    """mac_valid reports whether the 2-byte HMAC matches the ciphertext.
+# Two real hashtag channels whose 1-byte channel hashes collide (both 0x68):
+# key = sha256(name)[:16], channel hash = sha256(key)[0].
+_EMERGENCY = bytes.fromhex("e1ad578d25108e344808f30dfdaaf926")
+_CS = bytes.fromhex("e9116f8b7393ce25f753b8073b105a98")
 
-    These tests are synthetic (fixed test key, made-up text), but the
-    corruption mirrors flood copies actually observed on air: a repeater
-    flips bits after the LoRa CRC check, most often bit 7 of the last byte
-    of the packet, while the original MAC is kept. With AES-ECB only the
-    affected 16-byte block is garbled, so the timestamp (first block)
-    usually survives and the copy still decrypts.
-    """
 
-    _TEXT = "mgxs: bit flip test, spans several AES blocks"
+class TestChannelHashCollision:
 
-    def test_intact_packet_is_valid(self):
-        ciphertext, mac = _encrypt(1_790_273_363, flags=0, text=self._TEXT)
-        ts, text, mac_valid = decrypt_channel_message(ciphertext, mac, _KEY)
-        assert mac_valid is True
-        assert ts == 1_790_273_363
-        assert text == self._TEXT
+    def _packet(self, key: bytes, ts: int, text: str) -> dict:
+        import hashlib
+        import hmac as _hmac
+        plaintext = struct.pack("<I", ts) + b"\x00" + text.encode()
+        plaintext += b"\x00" * (-len(plaintext) % 16)
+        ciphertext = AES.new(key, AES.MODE_ECB).encrypt(plaintext)
+        mac = _hmac.new(key, ciphertext, hashlib.sha256).digest()[:2]
+        return {
+            "payload_type": 5,
+            "path_len": 1,
+            "path_hash_size": 1,
+            "path": "ab",
+            "chan_hash": hashlib.sha256(key).hexdigest()[:2],
+            "cipher_mac": mac.hex(),
+            "crypted": ciphertext.hex(),
+        }
 
-    def test_flipped_bit_is_invalid_but_still_decrypts(self):
-        ciphertext, mac = _encrypt(1_790_273_363, flags=0, text=self._TEXT)
-        corrupted = ciphertext[:-1] + bytes([ciphertext[-1] ^ 0x80])  # bit 7, last byte
-        ts, text, mac_valid = decrypt_channel_message(corrupted, mac, _KEY)
-        assert mac_valid is False
-        # Only the last block is garbled: timestamp and first blocks survive
-        assert ts == 1_790_273_363
-        assert text != self._TEXT
-        assert text.startswith(self._TEXT[:11])
+    def test_both_channels_share_the_hash(self):
+        import hashlib
+        assert hashlib.sha256(_EMERGENCY).digest()[0] == hashlib.sha256(_CS).digest()[0] == 0x68
 
-    def test_wrong_key_is_invalid(self):
-        ciphertext, mac = _encrypt(1_790_273_363, flags=0, text=self._TEXT)
-        _, _, mac_valid = decrypt_channel_message(ciphertext, mac, bytes(16))
-        assert mac_valid is False
+    def test_packet_is_matched_to_the_channel_whose_key_verifies(self):
+        parse_and_decrypt_rx_log = _module.parse_and_decrypt_rx_log
+        channels = {
+            9: {"channel_name": "#emergency", "channel_secret": _EMERGENCY.hex()},
+            11: {"channel_name": "#cs", "channel_secret": _CS.hex()},
+        }
+        result = parse_and_decrypt_rx_log(self._packet(_CS, 1_794_347_255, "ahoj"), channels)
+        assert result["decrypted"] is True
+        assert result["channel_idx"] == 11
+        assert result["timestamp"] == 1_794_347_255
+        assert result["text"] == "ahoj"
+        assert result["mac_valid"] is True
+
+    def test_rx_log_mac_status(self):
+        channels = {11: {"channel_secret": _CS.hex()}}
+        packet = self._packet(_CS, 1_794_347_255, "message spanning multiple blocks")
+        for valid in (True, False):
+            if not valid:
+                ciphertext = bytearray.fromhex(packet["crypted"])
+                ciphertext[-1] ^= 0x80
+                packet["crypted"] = ciphertext.hex()
+            raw = "1501ab" + packet["chan_hash"] + packet["cipher_mac"] + packet["crypted"]
+            for payload in (packet, {"raw_hex": raw}):
+                result = _module.parse_and_decrypt_rx_log(payload, channels)
+                assert result["mac_valid"] is valid
+                assert result["path"] == "ab"
+                if not valid:
+                    assert "text" not in result
+                    assert "channel_idx" not in result
+                assert "mac_valid" not in _module.parse_and_decrypt_rx_log(payload, {})

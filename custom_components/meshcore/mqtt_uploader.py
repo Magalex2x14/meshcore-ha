@@ -4,33 +4,42 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
-import inspect
 import json
 import re
 import shlex
 import ssl
 import subprocess
 import time
+from collections import deque
 from collections.abc import Callable
-from datetime import datetime, timezone
 from dataclasses import dataclass
-from typing import Any
+from datetime import UTC, datetime
+from typing import Any, Final
 
+import nacl.bindings
+import paho.mqtt.client as mqtt
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 
+from meshcore.events import EventType
+
+from .config import DEFAULT_MQTT_WS_PATH, MAX_MQTT_BROKERS, Settings
 from .const import (
-    CONF_MQTT_BROKERS,
-    CONF_MQTT_DECODER_CMD,
-    CONF_MQTT_IATA,
-    CONF_MQTT_TOKEN_TTL_SECONDS,
     CONF_NAME,
     CONF_PUBKEY,
 )
 
-import paho.mqtt.client as mqtt
-import nacl.bindings
-from meshcore.events import EventType
+# Bounds for the single publish queue. RX_LOG is the flood: on a dense mesh it
+# arrives faster than a stalled broker drains, so the oldest of those is dropped
+# first and every other event type is kept.
+PUBLISH_QUEUE_MAX: Final = 500
+PUBLISH_QUEUE_DROPPABLE: Final = "RX_LOG"
+
+# Seconds a paho connect attempt may spend on a dead broker before setup moves on.
+CONNECT_TIMEOUT: Final = 10.0
+
+# Seconds the private-key export may take before the token probe gives up.
+KEY_EXPORT_DEADLINE: Final = 15.0
 
 
 def _as_bool(value: str | bool | None, default: bool = False) -> bool:
@@ -48,6 +57,14 @@ def _as_int(value: str | int | None, default: int) -> int:
         return int(value)  # type: ignore[arg-type]
     except (TypeError, ValueError):
         return default
+
+
+def _normalize_ws_path(value: Any) -> str:
+    """Return the WebSocket path a broker serves MQTT on, always rooted."""
+    path = str(value or "").strip()
+    if not path:
+        return DEFAULT_MQTT_WS_PATH
+    return path if path.startswith("/") else f"/{path}"
 
 
 @dataclass
@@ -74,6 +91,7 @@ class BrokerConfig:
     client_id_prefix: str
     topic_status: str
     topic_packets: str
+    ws_path: str
 
     @property
     def name(self) -> str:
@@ -102,14 +120,15 @@ class MeshCoreMqttUploader:
         self.entry = entry
         self.api = api
         self.integration_version = (integration_version or "unknown").strip() or "unknown"
-        self.settings = entry.data.get(CONF_MQTT_BROKERS, {}) or {}
+        entry_settings = Settings.from_entry(entry)
+        self.settings = entry_settings.broker_records
         configured_name = str(entry.data.get(CONF_NAME, "meshcore") or "meshcore").strip()
         self.node_name = self._resolve_initial_node_name(configured_name)
         self.public_key = (entry.data.get(CONF_PUBKEY, "") or "").upper()
-        self.global_iata = str(entry.data.get(CONF_MQTT_IATA, "XYZ") or "XYZ").strip().upper()
-        self.decoder_cmd = str(entry.data.get(CONF_MQTT_DECODER_CMD, "meshcore-decoder") or "meshcore-decoder").strip()
+        self.global_iata = str(entry_settings.mqtt_iata or "XYZ").strip().upper()
+        self.decoder_cmd = str(entry_settings.mqtt_decoder_cmd or "meshcore-decoder").strip()
         self.default_token_ttl_seconds = _as_int(
-            entry.data.get(CONF_MQTT_TOKEN_TTL_SECONDS),
+            entry_settings.mqtt_token_ttl_seconds,
             3600,
         )
         # Auth token signing key is sourced from connected radio only.
@@ -124,6 +143,14 @@ class MeshCoreMqttUploader:
         self._packet_dedupe_ttl_seconds = 1.0
         self._status_refresh_interval_seconds = 300
         self._status_refresh_task: asyncio.Task[None] | None = None
+        self._stopped = False
+        # One queue and one consumer for the whole entry: every radio event
+        # used to get its own task and executor hop, whether or not a broker
+        # was reachable.
+        self._publish_queue: deque[tuple[str, Any]] = deque()
+        self._publish_wakeup = asyncio.Event()
+        self._publish_task: asyncio.Task[None] | None = None
+        self._dropped_events = 0
         self._startup_timestamp = time.time()
         self._device_stats: dict[str, Any] = {}
         self._status_meta: dict[str, str] = {
@@ -200,7 +227,7 @@ class MeshCoreMqttUploader:
         """Load broker configs from config entry data."""
         placeholder_iata_values = {"", "XYZ"}
         brokers: list[BrokerConfig] = []
-        for idx in range(1, 5):
+        for idx in range(1, MAX_MQTT_BROKERS + 1):
             broker_settings = self.settings.get(str(idx), {}) if isinstance(self.settings, dict) else {}
             broker_name = f"MQTT{idx}"
             enabled = _as_bool(
@@ -304,6 +331,7 @@ class MeshCoreMqttUploader:
                     ),
                     iata,
                 ),
+                ws_path=_normalize_ws_path(broker_settings.get("ws_path")),
             )
 
             if broker.is_letsmesh and iata in placeholder_iata_values:
@@ -364,16 +392,45 @@ class MeshCoreMqttUploader:
             broker: BrokerConfig = info["broker"]
             client = info["client"]
             try:
-                await self.hass.async_add_executor_job(
-                    client.connect, broker.server, broker.port, broker.keepalive
+                # paho's own socket deadline, plus a deadline on the await, so
+                # an unreachable broker cannot hold this up indefinitely.
+                client.connect_timeout = CONNECT_TIMEOUT
+                await asyncio.wait_for(
+                    self.hass.async_add_executor_job(
+                        client.connect, broker.server, broker.port, broker.keepalive
+                    ),
+                    CONNECT_TIMEOUT,
+                )
+                client.loop_start()
+            except TimeoutError:
+                self.logger.error(
+                    "[%s] Connection timed out after %.0fs; paho keeps retrying",
+                    broker.name,
+                    CONNECT_TIMEOUT,
                 )
                 client.loop_start()
             except Exception as ex:
-                self.logger.error("[%s] Connection error: %s", broker.name, ex)
+                # paho's loop retries a failed first connect with backoff, the
+                # same as after a timeout; without it the broker stays dead
+                # until the entry reloads.
+                self.logger.error(
+                    "[%s] Connection error: %s; paho keeps retrying", broker.name, ex
+                )
+                client.loop_start()
+        # An unload can stop the uploader while a connect above is pending;
+        # the clients made since then and the loops below must not outlive it.
+        if self._stopped:
+            await self.async_stop()
+            return
         if self._status_refresh_task is None or self._status_refresh_task.done():
             self._status_refresh_task = asyncio.create_task(
                 self._async_status_refresh_loop(),
                 name="meshcore_mqtt_status_refresh",
+            )
+        if self._publish_task is None or self._publish_task.done():
+            self._publish_task = asyncio.create_task(
+                self._async_publish_loop(),
+                name="meshcore_mqtt_publish",
             )
 
     async def _async_create_client(self, broker: BrokerConfig):
@@ -417,16 +474,19 @@ class MeshCoreMqttUploader:
 
         # Keep status retained so LetsMesh can resolve current connectivity state
         # even when subscribers come online after this client connects.
-        lwt_payload = json.dumps(self._build_status_payload("offline"))
-        client.will_set(
-            broker.topic_status,
-            lwt_payload,
-            qos=broker.qos,
-            retain=True,
-        )
+        if broker.topic_status:
+            lwt_payload = json.dumps(self._build_status_payload("offline"))
+            client.will_set(
+                broker.topic_status,
+                lwt_payload,
+                qos=broker.qos,
+                retain=True,
+            )
+        else:
+            self.logger.warning("[%s] Empty status topic; skipping MQTT will", broker.name)
 
         if broker.transport == "websockets":
-            client.ws_set_options(path="/", headers=None)
+            client.ws_set_options(path=broker.ws_path, headers=None)
 
         self.logger.info(
             "[%s] Ready (status_topic=%s packets_topic=%s auth_token=%s)",
@@ -635,15 +695,12 @@ class MeshCoreMqttUploader:
         if not self.api:
             self.logger.debug("[%s] No API instance available for private key export", broker.name)
             return None
-        try:
-            mesh_core = self.api.mesh_core
-        except Exception as ex:
-            self.logger.debug("[%s] MeshCore instance not ready for private key export: %s", broker.name, ex)
-            return None
 
         try:
             self.logger.info("[%s] Attempting to fetch private key from device (export_private_key)", broker.name)
-            result = await mesh_core.commands.export_private_key()
+            result = await self.api.exchange(
+                "export_private_key", deadline=KEY_EXPORT_DEADLINE
+            )
         except Exception as ex:
             self.logger.warning("[%s] Private key export command failed: %s", broker.name, ex)
             return None
@@ -785,7 +842,7 @@ class MeshCoreMqttUploader:
             payload_json = json.dumps(payload, separators=(",", ":")).encode("utf-8")
             header_encoded = self._base64url_encode(header_json)
             payload_encoded = self._base64url_encode(payload_json)
-            signing_input = f"{header_encoded}.{payload_encoded}".encode("utf-8")
+            signing_input = f"{header_encoded}.{payload_encoded}".encode()
 
             private_bytes = bytes.fromhex(private_key_hex)
             scalar = private_bytes[:32]
@@ -819,7 +876,7 @@ class MeshCoreMqttUploader:
         """Build status payload compatible with other uploaders."""
         payload: dict[str, Any] = {
             "status": state,
-            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "timestamp": datetime.now(UTC).isoformat(),
             "origin": self.node_name,
             "origin_id": self.public_key or "DEVICE",
             "source": "meshcore-ha",
@@ -883,18 +940,15 @@ class MeshCoreMqttUploader:
                 return {}
         return {}
 
-    async def _async_call_command_variants(
-        self, commands: Any, method_names: list[str]
-    ) -> dict[str, Any]:
+    async def _async_call_command_variants(self, method_names: list[str]) -> dict[str, Any]:
         """Try method-name variants and return first dict payload."""
+        if self.api is None:
+            return {}
         for name in method_names:
-            command = getattr(commands, name, None)
-            if not callable(command):
+            if self.api.command_parameters(name) is None:
                 continue
             try:
-                result = command()
-                if inspect.isawaitable(result):
-                    result = await result
+                result = await self.api.exchange(name)
                 payload = getattr(result, "payload", result)
                 parsed = self._parse_stats_payload(payload)
                 if parsed:
@@ -920,22 +974,11 @@ class MeshCoreMqttUploader:
             self._update_status_cache_from_event("self_info", cached_self_info)
 
         # Query device info immediately so model/firmware are available on first status publish.
-        try:
-            mesh_core = self.api.mesh_core
-            commands = getattr(mesh_core, "commands", None)
-        except Exception:
-            commands = None
-        if commands is None:
-            return
-
         for method_name in ["send_device_query", "device_query", "get_device_info"]:
-            command = getattr(commands, method_name, None)
-            if not callable(command):
+            if self.api.command_parameters(method_name) is None:
                 continue
             try:
-                result = command()
-                if inspect.isawaitable(result):
-                    result = await asyncio.wait_for(result, timeout=5)
+                result = await self.api.exchange(method_name, deadline=5)
                 payload = getattr(result, "payload", result)
                 if isinstance(payload, dict) and payload:
                     self._update_status_cache_from_event("device_info", payload)
@@ -954,25 +997,14 @@ class MeshCoreMqttUploader:
         if self.api is None:
             self._device_stats.update(stats)
             return
-        try:
-            mesh_core = self.api.mesh_core
-            commands = getattr(mesh_core, "commands", None)
-        except Exception:
-            commands = None
-        if commands is None:
-            self._device_stats.update(stats)
-            return
 
         core = await self._async_call_command_variants(
-            commands,
             ["stats_core", "get_stats_core", "send_stats_core", "statscore"],
         )
         radio = await self._async_call_command_variants(
-            commands,
             ["stats_radio", "get_stats_radio", "send_stats_radio", "statsradio"],
         )
         packets = await self._async_call_command_variants(
-            commands,
             ["stats_packets", "get_stats_packets", "send_stats_packets", "statspackets"],
         )
 
@@ -1016,7 +1048,7 @@ class MeshCoreMqttUploader:
     def _build_raw_event_payload(self, event_type: str, payload: Any) -> dict[str, Any]:
         """Build raw event payload for non-normalized broker mode."""
         return {
-            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "timestamp": datetime.now(UTC).isoformat(),
             "origin": self.node_name,
             "origin_id": self.public_key or "DEVICE",
             "source": "meshcore-ha",
@@ -1049,6 +1081,57 @@ class MeshCoreMqttUploader:
             await self.hass.async_add_executor_job(
                 self._publish_status_for_client, client, broker, "online"
             )
+
+    def queue_raw_event(self, event_type: str, payload: Any) -> bool:
+        """Accept one event for publication; False when nothing would publish.
+
+        A no-op when no broker is up, so the event forwarder can skip the task
+        and the executor hop entirely instead of scheduling work that ends in
+        an early return.
+        """
+        if not any(info.get("connected") for info in self._clients):
+            return False
+        if len(self._publish_queue) >= PUBLISH_QUEUE_MAX:
+            if not self._drop_oldest_droppable():
+                self.logger.debug("MQTT publish queue full; dropping %s", event_type)
+                return False
+        self._publish_queue.append((event_type, payload))
+        self._publish_wakeup.set()
+        return True
+
+    def _drop_oldest_droppable(self) -> bool:
+        """Drop the oldest packet-log entry; True when one was found.
+
+        Everything else in the queue is a message, an advert or a status
+        change a listener is waiting for, so a full queue sheds the flood
+        rather than the meaning.
+        """
+        for index, (event_type, _payload) in enumerate(self._publish_queue):
+            if PUBLISH_QUEUE_DROPPABLE in (event_type or "").upper():
+                del self._publish_queue[index]
+                self._dropped_events += 1
+                if self._dropped_events % 100 == 1:
+                    self.logger.warning(
+                        "MQTT publish queue saturated; dropped %d packet-log events",
+                        self._dropped_events,
+                    )
+                return True
+        return False
+
+    async def _async_publish_loop(self) -> None:
+        """Drain the publish queue on one task, one executor hop per event."""
+        while True:
+            if not self._publish_queue:
+                self._publish_wakeup.clear()
+                await self._publish_wakeup.wait()
+                continue
+            event_type, payload = self._publish_queue.popleft()
+            try:
+                await self.async_publish_raw_event(event_type, payload)
+            except asyncio.CancelledError:
+                raise
+            except Exception as ex:
+                self.logger.error("Error publishing %s to MQTT: %s", event_type, ex)
 
     async def async_publish_raw_event(self, event_type: str, payload: Any) -> None:
         """Publish one event without blocking the HA event loop callback path."""
@@ -1141,15 +1224,17 @@ class MeshCoreMqttUploader:
         if not isinstance(payload, dict):
             return None
 
-        et = (event_type or "").upper()
-        if "RX_LOG" not in et and "RF_LOG" not in et and "PACKET" not in et:
+        et = (event_type or "").upper().removeprefix("EVENTTYPE.")
+        if et not in {"RX_LOG_DATA", "RF_LOG", "RF_LOG_DATA", "RAW_LOG", "RAW_LOG_DATA"}:
             return None
 
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         payload_hex = str(payload.get("payload") or "").strip()
         raw_hex_fallback = str(payload.get("raw_hex") or "").strip()
         # Match packet-capture behavior: prefer payload, fallback to raw_hex without first 2 bytes.
         raw_hex = payload_hex or (raw_hex_fallback[4:] if len(raw_hex_fallback) > 4 else raw_hex_fallback)
+        if not raw_hex:
+            return None
         parsed = payload.get("parsed") if isinstance(payload.get("parsed"), dict) else {}
         decrypted = payload.get("decrypted") if isinstance(payload.get("decrypted"), dict) else {}
 
@@ -1175,8 +1260,9 @@ class MeshCoreMqttUploader:
 
                 route_map = {
                     0x00: "F",  # TRANSPORT_FLOOD
-                    0x01: "D",  # DIRECT
-                    0x03: "T",  # TRANSPORT_DIRECT
+                    0x01: "F",  # FLOOD
+                    0x02: "D",  # DIRECT
+                    0x03: "D",  # TRANSPORT_DIRECT
                 }
                 route = route_map.get(route_type, "U")
 
@@ -1223,10 +1309,13 @@ class MeshCoreMqttUploader:
             "raw": raw_hex,
             "SNR": str(payload.get("snr", "")),
             "RSSI": str(payload.get("rssi", "")),
-            "score": str(payload.get("score", "1000")),
-            "duration": str(payload.get("duration", "0")),
             "hash": hash_value,
         }
+        # A companion's RX log has neither field. Leave them out rather than
+        # publish a made-up value, which analyzers read as a perfect reception.
+        for field in ("score", "duration"):
+            if payload.get(field) is not None:
+                packet[field] = str(payload[field])
 
         path = str(parsed.get("path", "")).strip().upper() if parsed else ""
         if path and route == "D":
@@ -1236,13 +1325,17 @@ class MeshCoreMqttUploader:
 
     async def async_stop(self) -> None:
         """Stop all MQTT clients after publishing offline status."""
-        if self._status_refresh_task and not self._status_refresh_task.done():
-            self._status_refresh_task.cancel()
-            try:
-                await self._status_refresh_task
-            except asyncio.CancelledError:
-                pass
-        self._status_refresh_task = None
+        self._stopped = True
+        for attribute in ("_status_refresh_task", "_publish_task"):
+            task = getattr(self, attribute)
+            if task and not task.done():
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+            setattr(self, attribute, None)
+        self._publish_queue.clear()
         if not self._clients:
             return
         for info in self._clients:

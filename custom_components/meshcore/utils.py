@@ -5,10 +5,14 @@ from __future__ import annotations
 import hashlib
 import hmac
 import logging
+import math
 import re
+import sys
 from typing import Any, Final
 
 from Crypto.Cipher import AES
+from homeassistant.core import HomeAssistant
+from homeassistant.helpers import device_registry as dr
 from homeassistant.util import slugify
 
 from .const import BAT_VMAX, BAT_VMIN, CHANNEL_PREFIX, DOMAIN, MESSAGES_SUFFIX, NodeType
@@ -38,6 +42,26 @@ def extract_pubkey_hex(contact: dict[str, Any]) -> str:
     if isinstance(pk, dict):
         return pk.get("hex", "")
     return pk or ""
+
+
+def telemetry_pubkey_prefix(event: Any) -> str:
+    """Return the node a TELEMETRY_RESPONSE belongs to, or "" when unstated.
+
+    A polled response carries ``pubkey_prefix`` in its payload, but a frame
+    the node pushes names the sender as ``pubkey_pre`` in the payload and
+    ``pubkey_prefix`` in the event attributes only. Reading the payload alone
+    made every push frame look like the companion's own telemetry.
+    """
+    payload = getattr(event, "payload", None)
+    attributes = getattr(event, "attributes", None)
+    for source, key in (
+        (payload, "pubkey_prefix"),
+        (attributes, "pubkey_prefix"),
+        (payload, "pubkey_pre"),
+    ):
+        if isinstance(source, dict) and source.get(key):
+            return str(source[key])
+    return ""
 
 
 def get_node_type_str(node_type: str | None) -> str:
@@ -93,6 +117,62 @@ def format_entity_id(
     return f"{domain}.{sanitize_name(entity_name)}"
 
 
+def find_device(hass: HomeAssistant, entry_id: str, identifier: str) -> dr.DeviceEntry | None:
+    """Return this entry's device with the given identifier.
+
+    Newer Home Assistant keys identifiers per config entry and deprecates the
+    lookup that ignores the entry; older releases only have that lookup.
+    """
+    registry = dr.async_get(hass)
+    lookup = getattr(registry, "async_get_device_by_identifier", None)
+    if lookup is not None:
+        return lookup((DOMAIN, identifier), entry_id)
+    return registry.async_get_device(identifiers={(DOMAIN, identifier)})
+
+
+def via_companion(hass: HomeAssistant, entry_id: str) -> dict[str, Any]:
+    """Return the DeviceInfo field that links a node's device to its companion.
+
+    Newer Home Assistant takes the companion's registry id (via_device_id);
+    older releases only know the identifier pair (via_device).
+    """
+    if "via_device_id" not in getattr(dr.DeviceInfo, "__annotations__", {}):
+        return {"via_device": (DOMAIN, entry_id)}
+    device = find_device(hass, entry_id, entry_id)
+    return {"via_device_id": device.id} if device is not None else {}
+
+
+# The firmware's MAX_TEXT_LEN (BaseChatMesh.h): the plaintext budget for both
+# message kinds. A channel message spends part of it on the "<node name>: "
+# prefix and is cut without an error past the cap
+# (BaseChatMesh::sendGroupMessage); a direct message carries no prefix and is
+# refused outright instead (BaseChatMesh::composeMsgPacket returns NULL).
+TEXT_MAX_BYTES: Final = 160
+
+
+def channel_text_budget(node_name: str) -> int:
+    """Return the UTF-8 bytes of channel text the companion sends uncut."""
+    return TEXT_MAX_BYTES - len(f"{node_name}: ".encode())
+
+
+def direct_text_budget() -> int:
+    """Return the UTF-8 bytes of direct-message text the companion accepts."""
+    return TEXT_MAX_BYTES
+
+
+def truncate_to_bytes(text: str, limit: int) -> str:
+    """Cut text to at most ``limit`` UTF-8 bytes, never splitting a character.
+
+    Decoding the slice with ``ignore`` drops a multi-byte character the cut
+    landed inside, so the result is always shorter than the limit rather than
+    invalid UTF-8 the firmware would reject.
+    """
+    encoded = text.encode()
+    if len(encoded) <= limit:
+        return text
+    return encoded[:limit].decode("utf-8", "ignore")
+
+
 def get_channel_entity_id(
     domain: str, device_name: str, channel_idx: int, suffix: str = MESSAGES_SUFFIX
 ) -> str:
@@ -120,43 +200,34 @@ def extract_channel_idx(entity_key: str) -> int:
     return 0  # Default to channel 0 on error
 
 
-def sanitize_event_data(data: Any) -> Any:
-    """Make event data JSON serializable by converting bytes to hex strings.
+def is_valid_position(latitude: Any, longitude: Any) -> bool:
+    """Return True if both coordinates are numbers within the valid range.
 
-    This function recursively processes dictionaries, lists and other data types
-    to ensure they're safe for serialization in Home Assistant events.
-
-    Args:
-        data: The event data to sanitize
-
-    Returns:
-        JSON-serializable version of the data with bytes converted to hex strings
+    Adverts carry each coordinate as an int32 in millionths of a degree, so a
+    misconfigured node can advertise anything up to +/-2147.483647.
     """
-    if isinstance(data, dict):
-        return {k: sanitize_event_data(v) for k, v in data.items()}
-    elif isinstance(data, list):
-        return [sanitize_event_data(v) for v in data]
-    elif isinstance(data, tuple):
-        return tuple(sanitize_event_data(v) for v in data)
-    elif isinstance(data, bytes):
-        return data.hex()
-    elif hasattr(data, "__dict__") and not isinstance(data, type):
-        # For objects with __dict__, convert to a sanitized dict
-        # Skip for class objects (they have __dict__ but we don't want to process them)
-        return sanitize_event_data(vars(data))
-    else:
-        return data
+    try:
+        # NaN fails both comparisons
+        return -90 <= float(latitude) <= 90 and -180 <= float(longitude) <= 180
+    except (TypeError, ValueError):
+        return False
 
 
-def calculate_battery_percentage(voltage_mv: float) -> float:
+def calculate_battery_percentage(voltage_mv: float | None) -> float | None:
     """Calculate battery percentage using generic battery discharge curve.
+
+    In MeshCore firmware, `getBattMilliVolts()` returns 0 when the board does not
+    have a battery ADC (e.g. mains/USB-powered gateways). Return None for <= 0 mV
+    so Home Assistant reports the entity as `unknown` rather than 0%.
 
     Args:
         voltage_mv: Battery voltage in millivolts
 
     Returns:
-        Battery percentage (0-100)
+        Battery percentage (0-100) or None if battery measurement is unsupported
     """
+    if not isinstance(voltage_mv, (int, float)) or voltage_mv <= 0:
+        return None
     battery_percentage = (voltage_mv - BAT_VMIN) / (BAT_VMAX - BAT_VMIN) * 100
     return round(max(0, min(100, battery_percentage)), 2)
 
@@ -226,9 +297,7 @@ def build_device_id(
         return f"{entry_id}_{node_type}_{pubkey_prefix}"
 
 
-def decrypt_channel_message(
-    ciphertext: bytes, cipher_mac: bytes, channel_secret: bytes
-) -> tuple[int | None, str | None, bool]:
+def decrypt_channel_message(ciphertext: bytes, cipher_mac: bytes, channel_secret: bytes) -> tuple[int | None, str | None, bool | None]:
     """Decrypt a GroupText channel message using AES-128-ECB.
 
     Args:
@@ -237,23 +306,21 @@ def decrypt_channel_message(
         channel_secret: Channel secret key (16 bytes for AES-128)
 
     Returns:
-        Tuple of (timestamp, message_text, mac_valid) or (None, None, False) on
-        failure. The message is decrypted even when the MAC does not verify;
-        mac_valid tells the caller whether it did.
-
-    MAC: firmware computes HMAC-SHA256 over the ciphertext keyed with the
-    channel secret and keeps the first 2 bytes. HMAC zero-pads short keys, so
-    the 16-byte secret matches the zero-padded 32-byte buffer the firmware
-    uses. A mismatch means the ciphertext (or MAC) was corrupted in transit,
-    e.g. by a repeater flipping bits after the LoRa CRC check, or that the
-    packet belongs to another channel with the same 1-byte hash.
+        Tuple of (timestamp, message_text, mac_valid). Failed verification
+        leaves timestamp and text unset. An unchecked MAC is None.
     """
+    mac_valid = None
     try:
-        # Verify HMAC; decrypt anyway and report the result to the caller
+        # Verify the MAC. Channels can share the 1-byte channel hash, so a
+        # mismatch means this is not the channel's key: decrypting anyway
+        # would return garbage and stop the caller from trying the next
+        # channel. (HMAC pads the 16-byte secret with zeros, the same key
+        # the firmware uses, so real packets pass.)
         expected_mac = hmac.new(channel_secret, ciphertext, hashlib.sha256).digest()[:2]
-        mac_valid = expected_mac == cipher_mac
+        mac_valid = hmac.compare_digest(expected_mac, cipher_mac)
         if not mac_valid:
             _LOGGER.debug("HMAC verification failed for channel message")
+            return None, None, mac_valid
 
         # Decrypt using AES-128 ECB
         cipher = AES.new(channel_secret, AES.MODE_ECB)
@@ -267,7 +334,7 @@ def decrypt_channel_message(
 
     except Exception as ex:
         _LOGGER.debug(f"Error decrypting channel message: {ex}")
-        return None, None, False
+        return None, None, mac_valid
 
 
 def parse_and_decrypt_rx_log(payload: Any, channels_info: dict[int, dict]) -> dict[str, Any]:
@@ -279,8 +346,9 @@ def parse_and_decrypt_rx_log(payload: Any, channels_info: dict[int, dict]) -> di
 
     Returns:
         Dict with decryption-specific fields on success (channel_idx, channel_name,
-        timestamp, text, decrypted), or parsed fields on failure (header, path_len,
-        payload_type, path, channel_hash). Empty dict if not GroupText.
+        timestamp, text, decrypted, mac_valid), or parsed fields on failure (header, path_len,
+        payload_type, path, channel_hash). A failed MAC check adds mac_valid=False
+        unless a later channel with the same hash verifies.
     """
     result = {}
 
@@ -347,6 +415,8 @@ def parse_and_decrypt_rx_log(payload: Any, channels_info: dict[int, dict]) -> di
                         continue
 
                     timestamp, message_text, mac_valid = decrypt_channel_message(ciphertext, cipher_mac, channel_secret)
+                    if mac_valid is not None:
+                        result["mac_valid"] = mac_valid
 
                     if timestamp is not None and message_text is not None:
                         result = {
@@ -451,6 +521,8 @@ def parse_and_decrypt_rx_log(payload: Any, channels_info: dict[int, dict]) -> di
 
             if expected_hash_byte == channel_hash_byte:
                 timestamp, message_text, mac_valid = decrypt_channel_message(ciphertext, cipher_mac, channel_secret)
+                if mac_valid is not None:
+                    result["mac_valid"] = mac_valid
 
                 if timestamp is not None and message_text is not None:
                     result = {
@@ -698,3 +770,48 @@ def parse_rx_log_data(payload: Any) -> dict[str, Any]:
 
     return result
 
+
+_REPORTED_DEPRECATIONS: set[str] = set()
+
+
+def warn_deprecated_internal(name: str, advice: str) -> None:
+    """Log once per name when another integration touches a removed internal.
+
+    Companion integrations reached into the 2.x coordinator directly. 3.0 keeps
+    a few of those names alive so they don't break on upgrade, and names the
+    caller so users know which integration needs updating.
+    """
+    if name in _REPORTED_DEPRECATIONS:
+        return
+    _REPORTED_DEPRECATIONS.add(name)
+    caller = "unknown caller"
+    frame = sys._getframe(1)
+    while frame is not None:
+        path = frame.f_code.co_filename.replace("\\", "/")
+        if "custom_components/" in path and f"/{DOMAIN}/" not in path:
+            caller = f"{path.split('custom_components/', 1)[1]}:{frame.f_lineno}"
+            break
+        frame = frame.f_back
+    _LOGGER.warning(
+        "%s is a removed meshcore internal, called from %s. It still works in 3.0 "
+        "but will be deleted in a future release; %s",
+        name,
+        caller,
+        advice,
+    )
+
+
+LORA_PREAMBLE_SYMBOLS: Final = 16  # MeshCore sets this on every radio
+
+
+def lora_airtime(payload_len: int, sf: int, bw_khz: float, cr: int) -> float:
+    """Return the seconds a LoRa packet spends on air (Semtech AN1200.13).
+
+    ``cr`` is the coding-rate denominator the node reports, 5-8 for 4/5-4/8.
+    Explicit header and CRC, as MeshCore sends them.
+    """
+    symbol = (2**sf) / (bw_khz * 1000)
+    low_data_rate = 1 if symbol > 0.016 else 0
+    bits = 8 * payload_len - 4 * sf + 28 + 16
+    payload_symbols = 8 + max(math.ceil(bits / (4 * (sf - 2 * low_data_rate))) * cr, 0)
+    return (LORA_PREAMBLE_SYMBOLS + 4.25 + payload_symbols) * symbol

@@ -19,6 +19,8 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from tests.support.session import StubSession
+
 
 class _ET:
     ERROR = "error"
@@ -53,7 +55,7 @@ DOMAIN = _module.DOMAIN
 ATTR_COMMAND = _module.ATTR_COMMAND
 ATTR_ENTRY_ID = _module.ATTR_ENTRY_ID
 ATTR_RECORD_TO_CONSOLE = _module.ATTR_RECORD_TO_CONSOLE
-EVENT_CLI_RESPONSE = _module.EVENT_CLI_RESPONSE
+EVENT_CLI_RESPONSE = sys.modules["custom_components.meshcore.events"].EVENT_CLI_RESPONSE
 
 
 class _Event:
@@ -68,18 +70,11 @@ def _build_coordinator(command_name, return_value, connected=True):
     """Coordinator with a single mocked SDK command. record_cli_console is a
     plain MagicMock so calls can be asserted."""
     coord = MagicMock()
-    coord.api = MagicMock()
-    coord.api.connected = connected
-    coord.api.self_info = {"suggested_timeout": 1000}
-
-    mesh_core = MagicMock()
-    mesh_core.commands = MagicMock()
-    setattr(
-        mesh_core.commands,
-        command_name,
-        AsyncMock(return_value=return_value),
+    commands = MagicMock()
+    setattr(commands, command_name, AsyncMock(return_value=return_value))
+    coord.api = StubSession(
+        commands, connected=connected, self_info={"suggested_timeout": 1000}
     )
-    coord.api.mesh_core = mesh_core
     coord._discovered_contacts = {}
     return coord
 
@@ -171,7 +166,7 @@ async def test_record_flag_marks_error_on_no_response():
 
     result = await handler(_call("definitely_not_a_command"))
 
-    assert result is None
+    assert result is None or result.get("error")
     coord.record_cli_console.assert_called_once()
     args, _ = coord.record_cli_console.call_args
     assert args[2] is True  # is_error

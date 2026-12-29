@@ -1,22 +1,80 @@
 """Services for the MeshCore integration."""
 import ast
-import asyncio
-import inspect
 import logging
 import random
 import re
 import shlex
 import time
 import uuid
-import voluptuous as vol
-from typing import Any, Dict, Optional, cast
+from typing import Any, Final, cast
 
-from homeassistant.core import Context, HomeAssistant, ServiceCall, SupportsResponse
-from homeassistant.helpers import config_validation as cv
+import voluptuous as vol
 from homeassistant.const import MAJOR_VERSION, STATE_UNAVAILABLE, STATE_UNKNOWN
+from homeassistant.core import Context, HomeAssistant, ServiceCall, SupportsResponse
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
+from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.service import async_register_admin_service
+
 from meshcore.events import EventType
+
+from .binary_sensor import create_contact_sensor
+from .const import (
+    ATTR_CHANNEL_IDX,
+    ATTR_COMMAND,
+    ATTR_ENTRY_ID,
+    ATTR_MESSAGE,
+    ATTR_NODE_ID,
+    ATTR_PUBKEY_PREFIX,
+    ATTR_RECORD_TO_CONSOLE,
+    ATTR_SCOPE,
+    ATTR_TRUNCATE,
+    CONTACT_SUFFIX,
+    DOMAIN,
+    ENTITY_DOMAIN_BINARY_SENSOR,
+    MODE_DATA_ONLY,
+    SELECT_NO_ADDED,
+    SELECT_NO_CONTACTS,
+    SELECT_NO_DISCOVERED,
+    SERVICE_ADD_SELECTED_CONTACT,
+    SERVICE_CLEANUP_UNAVAILABLE_CONTACTS,
+    SERVICE_CLEAR_DISCOVERED_CONTACTS,
+    SERVICE_CLI_CLEAR,
+    SERVICE_EXECUTE_COMMAND,
+    SERVICE_EXECUTE_COMMAND_UI,
+    SERVICE_GET_CHANNELS,
+    SERVICE_GET_CONTACTS,
+    SERVICE_GET_DISCOVERED_CONTACT,
+    SERVICE_MESSAGE_SCRIPT,
+    SERVICE_REMOVE_DISCOVERED_CONTACT,
+    SERVICE_REMOVE_SELECTED_CONTACT,
+    SERVICE_SEND_CHANNEL_MESSAGE,
+    SERVICE_SEND_MESSAGE,
+    SERVICE_TRACE,
+    get_contact_discovery_mode,
+)
+from .events import fire_cli_response, fire_message_sent, fire_send_failed, sanitize_event_data
+from .traffic import (
+    OP_ADVERT,
+    OP_CHANNEL_MESSAGE,
+    OP_LOGIN,
+    OP_MESSAGE,
+    OP_NEIGHBOURS,
+    OP_PATH_DISCOVERY,
+    OP_STATUS,
+    OP_TELEMETRY,
+    OP_TRACE,
+    classify_lane,
+)
+from .utils import (
+    channel_text_budget,
+    direct_text_budget,
+    extract_pubkey_from_selection,
+    truncate_to_bytes,
+)
+
+_LOGGER = logging.getLogger(__name__)
+
 
 # Commands that modify values reported in SELF_INFO.
 # After these succeed, send_appstart() refreshes cached self_info
@@ -36,42 +94,95 @@ _SELF_INFO_COMMANDS = frozenset({
     "import_private_key",
 })
 
-from .const import (
-    ATTR_PUBKEY_PREFIX,
-    MODE_DATA_ONLY,
-    get_contact_discovery_mode,
-    DOMAIN,
-    SERVICE_SEND_MESSAGE,
-    SERVICE_SEND_CHANNEL_MESSAGE,
-    SERVICE_EXECUTE_COMMAND,
-    SERVICE_EXECUTE_COMMAND_UI,
-    SERVICE_CLI_CLEAR,
-    EVENT_CLI_RESPONSE,
-    SERVICE_MESSAGE_SCRIPT,
-    SERVICE_ADD_SELECTED_CONTACT,
-    SERVICE_REMOVE_SELECTED_CONTACT,
-    SERVICE_REMOVE_DISCOVERED_CONTACT,
-    SERVICE_CLEANUP_UNAVAILABLE_CONTACTS,
-    SERVICE_CLEAR_DISCOVERED_CONTACTS,
-    SERVICE_GET_CONTACTS,
-    SERVICE_GET_DISCOVERED_CONTACT,
-    SERVICE_GET_CHANNELS,
-    SERVICE_TRACE,
-    SELECT_NO_CONTACTS,
-    SELECT_NO_DISCOVERED,
-    SELECT_NO_ADDED,
-    ATTR_NODE_ID,
-    ATTR_CHANNEL_IDX,
-    ATTR_MESSAGE,
-    ATTR_COMMAND,
-    ATTR_ENTRY_ID,
-    ATTR_SCOPE,
-    ATTR_RECORD_TO_CONSOLE,
-)
-from .utils import extract_pubkey_from_selection
-from .binary_sensor import create_contact_sensor
 
-_LOGGER = logging.getLogger(__name__)
+# Commands the integration refuses to run for anyone. Each either destroys the
+# node's identity, wipes its configuration, or hands the radio raw frames that
+# bypass every gate above; none of them has a legitimate caller here. The gate
+# also refuses private SDK attributes, which is what a leading underscore is.
+DENIED_COMMANDS: Final = frozenset({
+    "request_factory_reset",
+    "confirm_factory_reset",
+    "import_private_key",
+    "send_raw_packet",
+    "send_raw_data",
+})
+
+
+# SDK command names that wait on a mesh round-trip rather than a local reply.
+# They hold the mesh lease, and the ones that wait for a remote frame run
+# outside the exchange lock so a minutes-long request cannot stall the message
+# drain or any other local command.
+_MESH_LEASE_COMMANDS = frozenset({
+    "send_advert",
+    "send_login",
+    "send_path_discovery",
+    "send_statusreq",
+    "send_telemetry_req",
+    "send_trace",
+    "send_msg",
+    "send_cmd",
+    "send_chan_msg",
+    "send_logout",
+    "send_binary_req",
+    "send_anon_req",
+    "send_node_discover_req",
+    "send_control_data",
+    "share_contact",
+    "req_neighbours_async",
+    "req_regions_async",
+    "req_owner_async",
+    "req_basic_async",
+})
+_REMOTE_WAIT_COMMANDS = frozenset({
+    "fetch_all_neighbours",
+    "send_msg_with_retry",
+    "req_status",
+    "req_telemetry",
+    "req_acl",
+})
+# What each metered mesh-bound command is, so the budget can pick its lane.
+_COMMAND_OPS = {
+    "send_advert": OP_ADVERT,
+    "send_path_discovery": OP_PATH_DISCOVERY,
+    "send_trace": OP_TRACE,
+    "send_login": OP_LOGIN,
+    "send_statusreq": OP_STATUS,
+    "send_telemetry_req": OP_TELEMETRY,
+    "fetch_all_neighbours": OP_NEIGHBOURS,
+    "send_msg_with_retry": OP_MESSAGE,
+    "send_msg": OP_MESSAGE,
+    "send_cmd": OP_MESSAGE,
+    "send_chan_msg": OP_CHANNEL_MESSAGE,
+    "send_logout": OP_LOGIN,
+    "send_login_sync": OP_LOGIN,
+    "send_path_discovery_sync": OP_PATH_DISCOVERY,
+    "send_binary_req": OP_STATUS,
+    "send_anon_req": OP_STATUS,
+    "send_node_discover_req": OP_PATH_DISCOVERY,
+    "send_control_data": OP_PATH_DISCOVERY,
+    "share_contact": OP_ADVERT,
+    "req_status": OP_STATUS,
+    "req_status_sync": OP_STATUS,
+    "req_telemetry": OP_TELEMETRY,
+    "req_telemetry_sync": OP_TELEMETRY,
+    "req_mma_sync": OP_STATUS,
+    "req_acl": OP_STATUS,
+    "req_acl_sync": OP_STATUS,
+    "req_neighbours_async": OP_NEIGHBOURS,
+    "req_neighbours_sync": OP_NEIGHBOURS,
+    "req_regions_async": OP_STATUS,
+    "req_regions_sync": OP_STATUS,
+    "req_owner_async": OP_STATUS,
+    "req_owner_sync": OP_STATUS,
+    "req_basic_async": OP_STATUS,
+    "req_basic_sync": OP_STATUS,
+}
+
+
+def _mesh_routing(command_name: str) -> tuple[bool, bool]:
+    """Return whether a command needs the mesh lease and waits on a remote reply."""
+    waits_remote = command_name.endswith("_sync") or command_name in _REMOTE_WAIT_COMMANDS
+    return waits_remote or command_name in _MESH_LEASE_COMMANDS, waits_remote
 
 
 # Schema for send_message service with either node_id or pubkey_prefix required
@@ -91,6 +202,7 @@ SEND_CHANNEL_MESSAGE_SCHEMA = vol.Schema(
         vol.Required(ATTR_MESSAGE): cv.string,
         vol.Optional(ATTR_ENTRY_ID): cv.string,
         vol.Optional(ATTR_SCOPE): vol.Any(None, cv.string),
+        vol.Optional(ATTR_TRUNCATE, default=False): cv.boolean,
     }
 )
 
@@ -133,33 +245,79 @@ def _ui_service_error(code: str, message: str, **details: Any) -> dict[str, Any]
     return {"error": code, "message": message, **details}
 
 
-def _resolve_ui_entry_id(hass: HomeAssistant, entry_id: str | None) -> tuple[str | None, dict | None]:
-    """Resolve one config entry for a UI-helper service call."""
-    coordinators = {
-        candidate_id: coordinator
-        for candidate_id, coordinator in hass.data.get(DOMAIN, {}).items()
+def _entries(hass: HomeAssistant) -> dict[str, Any]:
+    """Return the loaded coordinators by entry id, ignoring bookkeeping keys."""
+    return {
+        entry_id: coordinator
+        for entry_id, coordinator in hass.data.get(DOMAIN, {}).items()
         if hasattr(coordinator, "api")
     }
+
+
+def _connected(coordinator: Any) -> bool:
+    """Whether a coordinator's radio can carry a command right now."""
+    api = getattr(coordinator, "api", None)
+    return bool(api and api.connected)
+
+
+def resolve_target(
+    hass: HomeAssistant,
+    call: ServiceCall,
+    *,
+    prefer_connected: bool = False,
+    refuse_ambiguous: bool = False,
+) -> tuple[str | None, Any, dict | None]:
+    """Pick the entry a service call runs against: (entry_id, coordinator, error).
+
+    A named ``entry_id`` always wins, and a single configured radio answers
+    everything. With several radios and no name, the UI helpers refuse rather
+    than message the wrong mesh, while every other service keeps taking the
+    first candidate it always took — but the choice is logged, because picking
+    someone's radio for them is worth saying out loud.
+    """
+    entry_id = call.data.get(ATTR_ENTRY_ID)
+    coordinators = _entries(hass)
+
     if entry_id:
-        if entry_id not in coordinators:
-            return None, _ui_service_error(
+        coordinator = coordinators.get(entry_id)
+        if coordinator is None:
+            return None, None, _ui_service_error(
                 "config_entry_not_found",
                 f"MeshCore config entry not found: {entry_id}",
                 entry_id=entry_id,
             )
-        return entry_id, None
+        return entry_id, coordinator, None
+
     if not coordinators:
-        return None, _ui_service_error(
+        return None, None, _ui_service_error(
             "config_entry_not_found",
             "No MeshCore config entry is available",
         )
-    if len(coordinators) > 1:
-        return None, _ui_service_error(
+
+    if len(coordinators) == 1:
+        entry_id = next(iter(coordinators))
+        return entry_id, coordinators[entry_id], None
+
+    if refuse_ambiguous:
+        return None, None, _ui_service_error(
             "ambiguous_config_entry",
             "Multiple MeshCore config entries are available; entry_id is required",
             entry_ids=sorted(coordinators),
         )
-    return next(iter(coordinators)), None
+
+    entry_id = next(
+        (
+            candidate
+            for candidate, coordinator in coordinators.items()
+            if not prefer_connected or _connected(coordinator)
+        ),
+        next(iter(coordinators)),
+    )
+    _LOGGER.info(
+        "%s.%s named no entry; using %s of %s",
+        call.domain, call.service, entry_id, sorted(coordinators),
+    )
+    return entry_id, coordinators[entry_id], None
 
 
 def _resolve_ui_helper_state(
@@ -238,12 +396,12 @@ def _resolve_contact(arg: str, command_name: str, api: Any, coordinator: Any) ->
     if len(arg) < 6:
         _LOGGER.error("Invalid pubkey prefix length: %s", arg)
         return None
-    if not api or not api.mesh_core:
+    if not api or not api.connected:
         _LOGGER.error("Device not connected - cannot resolve contact")
         return None
-    contact = api.mesh_core.get_contact_by_key_prefix(arg)
+    contact = api.contact_by_prefix(arg)
     if not contact:
-        contact = api.mesh_core.get_contact_by_name(arg)
+        contact = api.contact_by_name(arg)
     if not contact and command_name == "add_contact":
         for dc in coordinator._discovered_contacts.values():
             if dc.get("public_key", "").startswith(arg) or dc.get("adv_name") == arg:
@@ -268,7 +426,7 @@ def _contact_error(arg: str, command_name: str, api: Any) -> dict:
             "contact's public key, or its exact name"
         )
         reason = "pubkey_prefix_too_short"
-    elif not api or not api.mesh_core:
+    elif not api or not api.connected:
         detail = "device not connected"
         reason = "not_connected"
     else:
@@ -280,6 +438,46 @@ def _contact_error(arg: str, command_name: str, api: Any) -> dict:
         "argument": arg,
         "detail": detail,
     }
+
+
+def _error_detail(result: Any) -> str:
+    """Describe a refused send the way the firmware reported it."""
+    payload = getattr(result, "payload", None)
+    if isinstance(payload, dict):
+        return str(
+            payload.get("code_string")
+            or payload.get("reason")
+            or payload.get("error_code")
+            or payload
+        )
+    return "unknown"
+
+
+def _fire_send_failed(
+    hass: HomeAssistant, coordinator: Any, *, reason: str, message_type: str, **details: Any
+) -> None:
+    """Announce a message that never left this radio.
+
+    A failed send used to be a log line and nothing else, so an automation
+    could not tell a delivered message from one that was never transmitted.
+    """
+    fire_send_failed(
+        hass,
+        getattr(coordinator, "config_entry", None),
+        reason=reason,
+        message_type=message_type,
+        **details,
+    )
+
+
+def _is_contact_sensor(entity: Any) -> bool:
+    """Whether a registry entry is one entry's per-contact diagnostic sensor."""
+    return (
+        entity.platform == DOMAIN
+        and entity.domain == ENTITY_DOMAIN_BINARY_SENSOR
+        and entity.config_entry_id is not None
+        and entity.unique_id.startswith(f"{entity.config_entry_id}_{CONTACT_SUFFIX}_")
+    )
 
 
 def _node_has_tracked_subscription(coordinator, pubkey_prefix: str) -> bool:
@@ -303,31 +501,26 @@ async def async_setup_services(hass: HomeAssistant) -> None:
     async def async_send_message_service(call: ServiceCall) -> None:
         """Handle sending a message service call."""
         message = call.data[ATTR_MESSAGE]
-        entry_id = call.data.get(ATTR_ENTRY_ID)
-        
-        # Check which target identifier was provided
-        if ATTR_NODE_ID in call.data:
-            # Sending by node_id (friendly name)
-            node_id = call.data[ATTR_NODE_ID]
-            pubkey_prefix = None
+
+        # Check which target identifier was provided. The schema cannot express
+        # "one of these two", so a call naming neither is refused here rather
+        # than raising KeyError from inside the send.
+        node_id = call.data.get(ATTR_NODE_ID)
+        pubkey_prefix = call.data.get(ATTR_PUBKEY_PREFIX)
+        if node_id is not None:
             target_identifier = f"node_id '{node_id}'"
-        else:
-            # Sending by public key
-            node_id = None
-            pubkey_prefix = call.data[ATTR_PUBKEY_PREFIX]
+        elif pubkey_prefix is not None:
             target_identifier = f"public key '{pubkey_prefix}'"
-        
-        # Iterate through all registered config entries
-        for config_entry_id, coordinator in hass.data[DOMAIN].items():
-            # Skip non-coordinator entries (like event listener flags)
-            if not hasattr(coordinator, 'api'):
-                continue
-                
-            _LOGGER.debug("Entry ID: %s, coordinator: %s", config_entry_id, coordinator)
-            # If entry_id is specified, only use the matching entry
-            if entry_id and entry_id != config_entry_id:
-                continue
-                
+        else:
+            raise HomeAssistantError(
+                translation_domain=DOMAIN,
+                translation_key="send_message_target_required",
+            )
+
+        config_entry_id, coordinator, _error = resolve_target(
+            hass, call, prefer_connected=True
+        )
+        if coordinator is not None:
             # Get the API from coordinator
             api = coordinator.api
             if api and api.connected:
@@ -335,29 +528,76 @@ async def async_setup_services(hass: HomeAssistant) -> None:
                     _LOGGER.debug(
                         "Sending message to %s: %s", target_identifier, message
                     )
-                    
+
+                    # The firmware refuses an over-long direct message rather
+                    # than cutting it, and reports it as ERR_CODE_TABLE_FULL,
+                    # which reads as a full contact table. Say what is wrong
+                    # here instead of forwarding that.
+                    size = len(message.encode())
+                    limit = direct_text_budget()
+                    if size > limit:
+                        _fire_send_failed(
+                            hass,
+                            coordinator,
+                            reason="too_long",
+                            message_type="direct",
+                            target=target_identifier,
+                            detail=f"{size} bytes, limit {limit}",
+                        )
+                        raise ServiceValidationError(
+                            translation_domain=DOMAIN,
+                            translation_key="direct_message_too_long",
+                            translation_placeholders={"size": str(size), "limit": str(limit)},
+                        )
+
                     # Get the contact object
                     contact = None
                     contact_name = None
                     if node_id is not None:
                         # Find contact by name
-                        contact = api.mesh_core.get_contact_by_name(node_id)
-                        if not contact:
-                            _LOGGER.error(f"Contact with name '{node_id}' not found")
-                            continue
+                        contact = api.contact_by_name(node_id)
                     else:
                         # Find contact by pubkey prefix
-                        contact = api.mesh_core.get_contact_by_key_prefix(pubkey_prefix)
-                        if not contact:
-                            _LOGGER.error(f"Contact with pubkey prefix '{pubkey_prefix}' not found")
-                            continue
-                    
-                    # Send the message using the new API
-                    result = await api.mesh_core.commands.send_msg(contact, message)
+                        contact = api.contact_by_prefix(pubkey_prefix)
+                    if not contact:
+                        _LOGGER.error("Contact not found: %s", target_identifier)
+                        _fire_send_failed(
+                            hass,
+                            coordinator,
+                            reason="contact_not_found",
+                            message_type="direct",
+                            target=target_identifier,
+                        )
+                        return
+
+                    try:
+                        coordinator.require_mesh_budget(
+                            classify_lane(OP_MESSAGE, contact), contact
+                        )
+                    except HomeAssistantError as ex:
+                        _fire_send_failed(
+                            hass,
+                            coordinator,
+                            reason="traffic_policy",
+                            message_type="direct",
+                            target=target_identifier,
+                            detail=str(ex),
+                        )
+                        raise
+
+                    result = await api.exchange("send_msg", contact, message)
 
                     if result.type == EventType.ERROR:
                         _LOGGER.warning(
                             "Failed to send message to %s: %s", target_identifier, result.payload
+                        )
+                        _fire_send_failed(
+                            hass,
+                            coordinator,
+                            reason="rejected",
+                            message_type="direct",
+                            target=target_identifier,
+                            detail=_error_detail(result),
                         )
                     else:
                         # Use the actual contact name for logging when available
@@ -368,6 +608,29 @@ async def async_setup_services(hass: HomeAssistant) -> None:
                         # Fire-and-forget: wait for ACK in background so the
                         # service call returns immediately after sending.
                         send_id = uuid.uuid4().hex[:8]
+                        sent = {
+                            "message": message,
+                            "device": config_entry_id,
+                            "message_type": "direct",
+                            "receiver": contact.get("adv_name") or contact.get("name"),
+                            "contact_public_key": pubkey,
+                            "send_id": send_id,
+                        }
+
+                        # The radio has taken the message: say so now rather
+                        # than after the ACK wait, which may last ten seconds
+                        # and may end in nothing. ``progressive`` marks this as
+                        # the interim word; the post-ACK event below is final.
+                        fire_message_sent(
+                            hass,
+                            coordinator.config_entry,
+                            {
+                                **sent,
+                                "timestamp": int(time.time()),
+                                "ack_received": False,
+                                "progressive": True,
+                            },
+                        )
 
                         # Bind every loop-scoped value this background task reads
                         # by value at task-creation time. Without this, the deferred
@@ -377,13 +640,11 @@ async def async_setup_services(hass: HomeAssistant) -> None:
                         # the sending coordinator to a trailing non-coordinator key,
                         # corrupting ``device``.
                         async def _wait_for_ack_and_notify(
-                            sender_entry_id=config_entry_id,
+                            entry=coordinator.config_entry,
                             api=api,
                             result=result,
-                            contact=contact,
-                            pubkey=pubkey,
                             display_name=display_name,
-                            send_id=send_id,
+                            sent=sent,
                         ):
                             """Background: wait for ACK then fire delivery event."""
                             ack_received = False
@@ -397,10 +658,10 @@ async def async_setup_services(hass: HomeAssistant) -> None:
                                         "Waiting for ACK (code=%s, timeout=%.1fs) for message to %s",
                                         ack_code[:8], ack_timeout, display_name
                                     )
-                                    ack_event = await api.mesh_core.dispatcher.wait_for_event(
+                                    ack_event = await api.wait_for(
                                         EventType.ACK,
-                                        attribute_filters={"code": ack_code},
-                                        timeout=ack_timeout
+                                        {"code": ack_code},
+                                        ack_timeout,
                                     )
                                     ack_received = ack_event is not None
                                     if ack_received:
@@ -410,17 +671,15 @@ async def async_setup_services(hass: HomeAssistant) -> None:
                             except Exception as ack_ex:
                                 _LOGGER.debug("Error waiting for ACK: %s", ack_ex)
 
-                            outgoing_msg = {
-                                "message": message,
-                                "device": sender_entry_id,
-                                "message_type": "direct",
-                                "receiver": contact.get("adv_name") or contact.get("name"),
-                                "timestamp": int(time.time()),
-                                "contact_public_key": pubkey,
-                                "ack_received": ack_received,
-                                "send_id": send_id,
-                            }
-                            hass.bus.async_fire(f"{DOMAIN}_message_sent", outgoing_msg)
+                            fire_message_sent(
+                                hass,
+                                entry,
+                                {
+                                    **sent,
+                                    "timestamp": int(time.time()),
+                                    "ack_received": ack_received,
+                                },
+                            )
 
                         # Retain the task reference (HA-native; ties it to the event
                         # loop so it cannot be GC'd before the ACK resolves).
@@ -428,32 +687,44 @@ async def async_setup_services(hass: HomeAssistant) -> None:
                             _wait_for_ack_and_notify(),
                             name=f"{DOMAIN}_ack_{send_id}",
                         )
+                except HomeAssistantError:
+                    raise
                 except Exception as ex:
                     _LOGGER.error(
                         "Error sending message to %s: %s", target_identifier, ex
                     )
-                # Only attempt with the first available API if no entry_id specified
-                if not entry_id:
-                    return
-    
+                    _fire_send_failed(
+                        hass,
+                        coordinator,
+                        reason="send_failed",
+                        message_type="direct",
+                        target=target_identifier,
+                        detail=str(ex),
+                    )
+            else:
+                _LOGGER.error(
+                    "Cannot send to %s: %s is not connected",
+                    target_identifier, config_entry_id,
+                )
+                _fire_send_failed(
+                    hass,
+                    coordinator,
+                    reason="not_connected",
+                    message_type="direct",
+                    target=target_identifier,
+                )
+
     async def async_send_channel_message_service(call: ServiceCall) -> None:
         """Handle sending a channel message service call."""
         channel_idx = call.data[ATTR_CHANNEL_IDX]
         message = call.data[ATTR_MESSAGE]
-        entry_id = call.data.get(ATTR_ENTRY_ID)
         scope = call.data.get(ATTR_SCOPE)
+        truncate = call.data.get(ATTR_TRUNCATE, False)
 
-        # Iterate through all registered config entries
-        for config_entry_id, coordinator in hass.data[DOMAIN].items():
-            # Skip non-coordinator entries (like event listener flags)
-            if not hasattr(coordinator, 'api'):
-                continue
-
-            _LOGGER.debug("Entry ID: %s, coordinator: %s", config_entry_id, coordinator.name)
-            # If entry_id is specified, only use the matching entry
-            if entry_id and entry_id != config_entry_id:
-                continue
-
+        config_entry_id, coordinator, _error = resolve_target(
+            hass, call, prefer_connected=True
+        )
+        if coordinator is not None:
             # Get the API from coordinator
             api = coordinator.api
             if api and api.connected:
@@ -462,29 +733,84 @@ async def async_setup_services(hass: HomeAssistant) -> None:
                         "Sending message to channel %s: %s", channel_idx, message
                     )
 
-                    # Set flood scope before sending if requested, then always reset.
-                    if scope is not None:
-                        _LOGGER.debug("Setting flood scope to: %s", scope)
-                        scope_result = await api.mesh_core.commands.set_flood_scope(scope)
-                        if scope_result.type == EventType.ERROR:
-                            _LOGGER.warning(
-                                "Failed to set flood scope %s: %s", scope, scope_result.payload
-                            )
-
-                    # Capture a fallback timestamp before sending.
-                    # The actual device timestamp may differ from the HA server clock.
-                    fallback_timestamp = int(time.time())
+                    # Cut or refuse before anything else reads the text, so the
+                    # send, the outgoing event and the delivery tracking that
+                    # sizes its repeat window from it all see the same bytes.
+                    size = len(message.encode())
+                    limit = channel_text_budget(api.node_name)
+                    truncated = size > limit
+                    if truncated and not truncate:
+                        _fire_send_failed(
+                            hass,
+                            coordinator,
+                            reason="too_long",
+                            message_type="channel",
+                            channel_idx=channel_idx,
+                            detail=f"{size} bytes, limit {limit}",
+                        )
+                        raise ServiceValidationError(
+                            translation_domain=DOMAIN,
+                            translation_key="channel_message_too_long",
+                            translation_placeholders={"size": str(size), "limit": str(limit)},
+                        )
+                    if truncated:
+                        message = truncate_to_bytes(message, limit)
+                        _LOGGER.info(
+                            "Channel %s message cut from %s to %s bytes to fit the "
+                            "firmware budget",
+                            channel_idx, size, len(message.encode()),
+                        )
 
                     try:
-                        result = await api.mesh_core.commands.send_chan_msg(channel_idx, message, timestamp=fallback_timestamp)
-                    finally:
+                        coordinator.require_mesh_budget(classify_lane(OP_CHANNEL_MESSAGE))
+                    except HomeAssistantError as ex:
+                        _fire_send_failed(
+                            hass,
+                            coordinator,
+                            reason="traffic_policy",
+                            message_type="channel",
+                            channel_idx=channel_idx,
+                            detail=str(ex),
+                        )
+                        raise
+
+                    # Set flood scope before sending if requested, then always reset.
+                    async with api.transaction():
                         if scope is not None:
-                            _LOGGER.debug("Resetting flood scope after send")
-                            await api.mesh_core.commands.set_flood_scope(None)
+                            _LOGGER.debug("Setting flood scope to: %s", scope)
+                            scope_result = await api.exchange("set_flood_scope", scope)
+                            if scope_result.type == EventType.ERROR:
+                                _LOGGER.warning(
+                                    "Failed to set flood scope %s: %s", scope, scope_result.payload
+                                )
+
+                        # Capture a fallback timestamp before sending.
+                        # The actual device timestamp may differ from the HA server clock.
+                        fallback_timestamp = int(time.time())
+
+                        try:
+                            result = await api.exchange(
+                                "send_chan_msg",
+                                channel_idx,
+                                message,
+                                timestamp=fallback_timestamp,
+                            )
+                        finally:
+                            if scope is not None:
+                                _LOGGER.debug("Resetting flood scope after send")
+                                await api.exchange("set_flood_scope", None)
 
                     if result.type == EventType.ERROR:
                         _LOGGER.warning(
                             "Failed to send message to channel %s: %s", channel_idx, result.payload
+                        )
+                        _fire_send_failed(
+                            hass,
+                            coordinator,
+                            reason="rejected",
+                            message_type="channel",
+                            channel_idx=channel_idx,
+                            detail=_error_detail(result),
                         )
                     else:
                         _LOGGER.info(
@@ -516,21 +842,41 @@ async def async_setup_services(hass: HomeAssistant) -> None:
                             "send_timestamp": send_timestamp,
                             "send_id": uuid.uuid4().hex[:8],
                             "scope": scope,
+                            "truncated": truncated,
                         }
                         # Fire event for outgoing message to update message-related entities
-                        hass.bus.async_fire(f"{DOMAIN}_message_sent", outgoing_msg)
+                        fire_message_sent(hass, coordinator.config_entry, outgoing_msg)
+                except HomeAssistantError:
+                    raise
                 except Exception as ex:
                     _LOGGER.error(
                         "Error sending message to channel %s: %s", channel_idx, ex
                     )
-                # Only attempt with the first available API if no entry_id specified
-                if not entry_id:
-                    return
+                    _fire_send_failed(
+                        hass,
+                        coordinator,
+                        reason="send_failed",
+                        message_type="channel",
+                        channel_idx=channel_idx,
+                        detail=str(ex),
+                    )
+            else:
+                _LOGGER.error(
+                    "Cannot send to channel %s: %s is not connected",
+                    channel_idx, config_entry_id,
+                )
+                _fire_send_failed(
+                    hass,
+                    coordinator,
+                    reason="not_connected",
+                    message_type="channel",
+                    channel_idx=channel_idx,
+                )
 
     # Create combined message script service
     async def async_message_script_service(call: ServiceCall) -> dict[str, Any] | None:
         """Handle the combined messaging script service that works with UI helpers."""
-        entry_id, error = _resolve_ui_entry_id(hass, call.data.get(ATTR_ENTRY_ID))
+        entry_id, _coordinator, error = resolve_target(hass, call, refuse_ambiguous=True)
         if error:
             return error
 
@@ -636,6 +982,7 @@ async def async_setup_services(hass: HomeAssistant) -> None:
             )
         except Exception as ex:
             _LOGGER.warning(f"Could not clear message input: {ex}")
+        return {"success": True}
     
     async def _async_run_command(call: ServiceCall):
         """Parse and run an execute_command call; return the normalized response.
@@ -645,7 +992,6 @@ async def async_setup_services(hass: HomeAssistant) -> None:
         layered on by async_execute_command_service, not here.
         """
         command_str = call.data[ATTR_COMMAND]
-        entry_id = call.data.get(ATTR_ENTRY_ID)
 
         # Support both functional: cmd(arg1, kw=val) and positional: cmd arg1 arg2
         functional = _parse_functional_command(command_str)
@@ -667,412 +1013,378 @@ async def async_setup_services(hass: HomeAssistant) -> None:
             kw_literals = {}
         
         _LOGGER.debug("Executing command: %s with arguments: %s", command_name, arguments)
-        
-        # Iterate through all registered config entries
-        for config_entry_id, coordinator in hass.data[DOMAIN].items():
-            # Skip non-coordinator entries (like event listener flags)
-            if not hasattr(coordinator, 'api'):
-                continue
-                
-            # If entry_id is specified, only use the matching entry
-            if entry_id and entry_id != config_entry_id:
-                continue
-                
-            # Get the API from coordinator
-            api = coordinator.api
-            if api and api.connected:
-                try:
-                    # Get the command method from the commands object
-                    command_method = getattr(api.mesh_core.commands, command_name, None)
-                    
-                    if not command_method:
-                        _LOGGER.error("Command not found: %s", command_name)
-                        continue
-                    
-                    # Define known command parameter types
-                    # Format: {command_name: [param1_type, param2_type, ...]}
-                    command_param_types = {
-                        # Device commands with no parameters
-                        "send_appstart": [],
-                        "send_device_query": [],
-                        "reboot": [],
-                        "get_bat": [],
-                        "get_time": [],
-                        "get_self_telemetry": [],
-                        "get_custom_vars": [],
-                        "export_private_key": [],
-                        "sign_start": [],
-                        "sign_finish": [],
-                        "get_stats_core": [],
-                        "get_stats_radio": [],
-                        "get_stats_packets": [],
-                        "get_allowed_repeat_freq": [],
-                        "get_path_hash_mode": [],
 
-                        # Contact commands
-                        "get_contacts": ["int"],  # lastmod parameter (optional, defaults to 0)
-                        "reset_path": ["contact"],
-                        "share_contact": ["contact"],
-                        "export_contact": ["contact"],
-                        "remove_contact": ["contact"],
-                        "import_contact": ["bytes"],
-                        "update_contact": ["contact", "str", "str"],  # contact, path, flags
-                        "add_contact": ["contact"],
-                        "change_contact_path": ["contact", "int"],
-                        "change_contact_flags": ["contact", "int"],
-                        "set_autoadd_config": ["int"],
-                        "get_autoadd_config": [],
+        if command_name in DENIED_COMMANDS or command_name.startswith("_"):
+            raise HomeAssistantError(
+                translation_domain=DOMAIN,
+                translation_key="command_denied",
+                translation_placeholders={"command": command_name},
+            )
 
-                        # Messaging commands
-                        "get_msg": ["float"],  # timeout (optional)
-                        "send_login": ["contact", "str"],
-                        "send_logout": ["contact"],
-                        "send_statusreq": ["contact"],
-                        "send_telemetry_req": ["contact"],
-                        "send_msg": ["contact", "str", "int"],  # contact, message, timestamp (optional)
-                        "send_msg_with_retry": ["contact", "str"],  # contact, message (many optional params)
-                        "send_chan_msg": ["int", "str", "int"],  # channel, message, timestamp
-                        "send_cmd": ["contact", "str", "int"],  # contact, command, timestamp (optional)
-                        "send_binary_req": ["contact", "int"],  # contact, BinaryReqType (int enum)
-                        "send_path_discovery": ["contact"],
-                        "send_trace": ["int", "int", "int", "bytes"],  # auth_code, tag, flags, path
-                        "set_flood_scope": ["str"],
+        config_entry_id, coordinator, _error = resolve_target(
+            hass, call, prefer_connected=True
+        )
+        if coordinator is None or not _connected(coordinator):
+            _LOGGER.error("Failed to execute command on any device: %s", command_name)
+            return
 
-                        # Binary commands
-                        "req_telemetry": ["contact", "int"],  # contact, timeout
-                        "req_telemetry_sync": ["contact", "int"],
-                        "req_mma": ["contact", "int", "int"],  # contact, timeout, min_timeout
-                        "req_mma_sync": ["contact", "int", "int", "int"],  # contact, start, end, timeout
-                        "req_acl": ["contact", "int"],  # contact, timeout
-                        "req_acl_sync": ["contact", "int"],
-                        "req_status": ["contact"],
-                        "req_status_sync": ["contact"],
-                        "req_neighbours_async": ["contact"],
-                        "req_neighbours_sync": ["contact"],
-                        "fetch_all_neighbours": ["contact"],
-                        "req_regions_async": ["contact"],
-                        "req_regions_sync": ["contact"],
-                        "req_owner_async": ["contact"],
-                        "req_owner_sync": ["contact"],
-                        "req_basic_async": ["contact"],
-                        "req_basic_sync": ["contact"],
+        api = coordinator.api
+        try:
+            # Resolve the command by name through the session's gate
+            sig_params = api.command_parameters(command_name)
 
-                        # Control data commands
-                        "send_control_data": ["int", "bytes"],  # control_type, payload
-                        "send_node_discover_req": ["int", "bool"],  # filter, prefix_only (tag/since optional)
+            if sig_params is None:
+                _LOGGER.error("Command not found: %s", command_name)
+                return
+            
+            # Define known command parameter types
+            # Format: {command_name: [param1_type, param2_type, ...]}
+            command_param_types = {
+                # Device commands with no parameters
+                "send_appstart": [],
+                "send_device_query": [],
+                "reboot": [],
+                "get_bat": [],
+                "get_time": [],
+                "get_self_telemetry": [],
+                "get_custom_vars": [],
+                "export_private_key": [],
+                "sign_start": [],
+                "sign_finish": [],
+                "get_stats_core": [],
+                "get_stats_radio": [],
+                "get_stats_packets": [],
+                "get_allowed_repeat_freq": [],
+                "get_path_hash_mode": [],
 
-                        # Device configuration commands
-                        "send_advert": ["bool"],
-                        "set_name": ["str"],
-                        "set_time": ["int"],
-                        "set_tx_power": ["int"],
-                        "set_devicepin": ["int"],
-                        "set_multi_acks": ["int"],
-                        "set_coords": ["float", "float"],
-                        "set_radio": ["float", "float", "int", "int"],
-                        "set_tuning": ["int", "int"],
-                        "set_telemetry_mode_base": ["int"],
-                        "set_telemetry_mode_loc": ["int"],
-                        "set_telemetry_mode_env": ["int"],
-                        "set_manual_add_contacts": ["bool"],
-                        "set_advert_loc_policy": ["int"],
-                        "set_other_params": ["bool", "int", "int", "int", "int"],  # 5 parameters
-                        "set_custom_var": ["str", "str"],  # key, value
-                        "set_path_hash_mode": ["int"],
-                        "import_private_key": ["bytes"],
-                        "sign_data": ["bytes"],
-                        "sign": ["bytes", "int"],  # data, chunk_size (timeout optional)
-                        "get_channel": ["int"],
-                        "set_channel": ["int", "str", "bytes"],
-                    }
-                    
-                    param_types = command_param_types.get(command_name, [])
-                    prepared_args = []
-                    prepared_kwargs = {}
+                # Contact commands
+                "get_contacts": ["int"],  # lastmod parameter (optional, defaults to 0)
+                "reset_path": ["contact"],
+                "share_contact": ["contact"],
+                "export_contact": ["contact"],
+                "remove_contact": ["contact"],
+                "import_contact": ["bytes"],
+                "update_contact": ["contact", "str", "str"],  # contact, path, flags
+                "add_contact": ["contact"],
+                "change_contact_path": ["contact", "str"],  # contact, path hex[:hash_mode]
+                "change_contact_flags": ["contact", "int"],
+                "set_autoadd_config": ["int"],
+                "get_autoadd_config": [],
 
-                    if pos_literals is not None:
-                        # Functional format: values are already-typed Python literals
-                        for i, val in enumerate(pos_literals):
-                            ptype = param_types[i] if i < len(param_types) else None
-                            if ptype == "contact":
-                                contact = _resolve_contact(str(val), command_name, api, coordinator)
-                                if contact is None:
-                                    return _contact_error(str(val), command_name, api)
-                                prepared_args.append(contact)
-                            else:
-                                prepared_args.append(val)
-                        if kw_literals:
-                            sig_params = list(inspect.signature(command_method).parameters.keys())
-                            for kw_name, kw_val in kw_literals.items():
-                                if kw_name not in sig_params:
-                                    _LOGGER.error("Unknown keyword '%s' for command '%s'", kw_name, command_name)
-                                    return {"error": "unknown_keyword", "command": command_name, "argument": kw_name}
-                                idx = sig_params.index(kw_name)
-                                ptype = param_types[idx] if idx < len(param_types) else None
-                                if ptype == "contact":
-                                    original_kw = str(kw_val)
-                                    kw_val = _resolve_contact(original_kw, command_name, api, coordinator)
-                                    if kw_val is None:
-                                        return _contact_error(original_kw, command_name, api)
-                                prepared_kwargs[kw_name] = kw_val
+                # Messaging commands
+                "get_msg": ["float"],  # timeout (optional)
+                "send_login": ["contact", "str"],
+                "send_logout": ["contact"],
+                "send_statusreq": ["contact"],
+                "send_telemetry_req": ["contact"],
+                "send_msg": ["contact", "str", "int"],  # contact, message, timestamp (optional)
+                "send_msg_with_retry": ["contact", "str"],  # contact, message (many optional params)
+                "send_chan_msg": ["int", "str", "int"],  # channel, message, timestamp
+                "send_cmd": ["contact", "str", "int"],  # contact, command, timestamp (optional)
+                "send_anon_req": ["contact", "int"],
+                "send_binary_req": ["contact", "int"],  # contact, BinaryReqType (int enum)
+                "send_path_discovery": ["contact"],
+                "send_login_sync": ["contact", "str"],
+                "send_path_discovery_sync": ["contact"],
+                "send_trace": ["int", "int", "int", "bytes"],  # auth_code, tag, flags, path
+                "set_flood_scope": ["str"],
+
+                # Binary commands
+                "req_telemetry": ["contact", "int"],  # contact, timeout
+                "req_telemetry_sync": ["contact", "int"],
+                "req_mma": ["contact", "int", "int"],  # contact, timeout, min_timeout
+                "req_mma_sync": ["contact", "int", "int", "int"],  # contact, start, end, timeout
+                "req_acl": ["contact", "int"],  # contact, timeout
+                "req_acl_sync": ["contact", "int"],
+                "req_status": ["contact"],
+                "req_status_sync": ["contact"],
+                "req_neighbours_async": ["contact"],
+                "req_neighbours_sync": ["contact"],
+                "fetch_all_neighbours": ["contact"],
+                "req_regions_async": ["contact"],
+                "req_regions_sync": ["contact"],
+                "req_owner_async": ["contact"],
+                "req_owner_sync": ["contact"],
+                "req_basic_async": ["contact"],
+                "req_basic_sync": ["contact"],
+
+                # Control data commands
+                "send_control_data": ["int", "bytes"],  # control_type, payload
+                "send_node_discover_req": ["int", "bool"],  # filter, prefix_only (tag/since optional)
+
+                # Device configuration commands
+                "send_advert": ["bool"],
+                "set_name": ["str"],
+                "set_time": ["int"],
+                "set_tx_power": ["int"],
+                "set_devicepin": ["int"],
+                "set_multi_acks": ["int"],
+                "set_coords": ["float", "float"],
+                "set_radio": ["float", "float", "int", "int"],
+                "set_tuning": ["int", "int"],
+                "set_telemetry_mode_base": ["int"],
+                "set_telemetry_mode_loc": ["int"],
+                "set_telemetry_mode_env": ["int"],
+                "set_manual_add_contacts": ["bool"],
+                "set_advert_loc_policy": ["int"],
+                "set_other_params": ["bool", "int", "int", "int", "int"],  # 5 parameters
+                "set_custom_var": ["str", "str"],  # key, value
+                "set_path_hash_mode": ["int"],
+                "import_private_key": ["bytes"],
+                "sign_data": ["bytes"],
+                "sign": ["bytes", "int"],  # data, chunk_size (timeout optional)
+                "get_channel": ["int"],
+                "set_channel": ["int", "str", "bytes"],
+            }
+            
+            param_types = command_param_types.get(command_name, [])
+            prepared_args = []
+            prepared_kwargs = {}
+
+            if pos_literals is not None:
+                # Functional format: values are already-typed Python literals
+                for i, val in enumerate(pos_literals):
+                    ptype = param_types[i] if i < len(param_types) else None
+                    if ptype == "contact":
+                        contact = _resolve_contact(str(val), command_name, api, coordinator)
+                        if contact is None:
+                            return _contact_error(str(val), command_name, api)
+                        prepared_args.append(contact)
                     else:
-                        # Space-separated format: convert string arguments by declared type
-                        for i, arg in enumerate(arguments or []):
-                            param_type = param_types[i] if i < len(param_types) else "str"
-                            if param_type == "contact":
-                                contact = _resolve_contact(arg, command_name, api, coordinator)
-                                if contact is None:
-                                    return _contact_error(arg, command_name, api)
-                                prepared_args.append(contact)
-                            elif param_type == "int":
-                                try:
-                                    prepared_args.append(int(arg))
-                                except ValueError:
-                                    _LOGGER.error("Could not convert '%s' to integer", arg)
-                                    return
-                            elif param_type == "float":
-                                try:
-                                    prepared_args.append(float(arg))
-                                except ValueError:
-                                    _LOGGER.error("Could not convert '%s' to float", arg)
-                                    return
-                            elif param_type == "bool":
-                                if arg.lower() in ("true", "yes", "y", "1"):
-                                    prepared_args.append(True)
-                                elif arg.lower() in ("false", "no", "n", "0"):
-                                    prepared_args.append(False)
-                                else:
-                                    _LOGGER.error("Could not convert '%s' to boolean", arg)
-                                    return
-                            elif param_type == "bytes":
-                                try:
-                                    prepared_args.append(bytes.fromhex(arg))
-                                except ValueError:
-                                    _LOGGER.error("Could not convert '%s' to bytes - invalid hex string", arg)
-                                    return
-                            else:
-                                prepared_args.append(arg)
-
-                    # get_msg and raw SYNC_NEXT_MESSAGE consume the shared chat queue.
-                    raw_data = prepared_args[0] if prepared_args else prepared_kwargs.get("data")
-                    drains_messages = command_name == "get_msg" or (
-                        command_name == "send"
-                        and isinstance(raw_data, (bytes, bytearray))
-                        and raw_data[:1] == b"\x0a"
-                    )
-                    if drains_messages and not coordinator.consume_incoming_messages:
-                        return {"error": "Incoming message consumption is disabled"}
-
-                    _LOGGER.debug("Executing %s args=%s kwargs=%s", command_name, prepared_args, prepared_kwargs)
-                    result = await command_method(*prepared_args, **prepared_kwargs)
-
-                    # Refresh SELF_INFO after commands that modify config values
-                    # so HA sensors immediately reflect the new state.
-                    if command_name in _SELF_INFO_COMMANDS and result.type != EventType.ERROR:
+                        prepared_args.append(val)
+                if kw_literals:
+                    for kw_name, kw_val in kw_literals.items():
+                        if kw_name not in sig_params:
+                            _LOGGER.error("Unknown keyword '%s' for command '%s'", kw_name, command_name)
+                            return {"error": "unknown_keyword", "command": command_name, "argument": kw_name}
+                        idx = sig_params.index(kw_name)
+                        ptype = param_types[idx] if idx < len(param_types) else None
+                        if ptype == "contact":
+                            original_kw = str(kw_val)
+                            kw_val = _resolve_contact(original_kw, command_name, api, coordinator)
+                            if kw_val is None:
+                                return _contact_error(original_kw, command_name, api)
+                        prepared_kwargs[kw_name] = kw_val
+            else:
+                # Space-separated format: convert string arguments by declared type
+                for i, arg in enumerate(arguments or []):
+                    param_type = param_types[i] if i < len(param_types) else "str"
+                    if param_type == "contact":
+                        contact = _resolve_contact(arg, command_name, api, coordinator)
+                        if contact is None:
+                            return _contact_error(arg, command_name, api)
+                        prepared_args.append(contact)
+                    elif param_type == "int":
                         try:
-                            appstart_result = await api.mesh_core.commands.send_appstart()
-                            api._cache_self_info_event(appstart_result)
-                        except Exception as ex:
-                            _LOGGER.warning(
-                                "Failed to refresh SELF_INFO after %s: %s",
-                                command_name, ex,
-                            )
+                            prepared_args.append(int(arg))
+                        except ValueError:
+                            _LOGGER.error("Could not convert '%s' to integer", arg)
+                            return {"error": "invalid_argument", "command": command_name, "detail": f"{arg} is not a valid int"}
+                    elif param_type == "float":
+                        try:
+                            prepared_args.append(float(arg))
+                        except ValueError:
+                            _LOGGER.error("Could not convert '%s' to float", arg)
+                            return {"error": "invalid_argument", "command": command_name, "detail": f"{arg} is not a valid float"}
+                    elif param_type == "bool":
+                        if arg.lower() in ("true", "yes", "y", "1"):
+                            prepared_args.append(True)
+                        elif arg.lower() in ("false", "no", "n", "0"):
+                            prepared_args.append(False)
+                        else:
+                            _LOGGER.error("Could not convert '%s' to boolean", arg)
+                            return {"error": "invalid_argument", "command": command_name, "detail": f"{arg} is not a valid bool"}
+                    elif param_type == "bytes":
+                        try:
+                            prepared_args.append(bytes.fromhex(arg))
+                        except ValueError:
+                            _LOGGER.error("Could not convert '%s' to bytes - invalid hex string", arg)
+                            return {"error": "invalid_argument", "command": command_name, "detail": f"{arg} is not hex"}
+                    else:
+                        prepared_args.append(arg)
 
-                    # Update coordinator channel info after set_channel
-                    if command_name == "set_channel" and result.type != EventType.ERROR:
-                        channel_idx = prepared_args[0]
-                        # Fetch updated channel info
-                        channel_info_result = await api.mesh_core.commands.get_channel(channel_idx)
-                        if channel_info_result.type != EventType.ERROR:
-                            coordinator._channel_info[channel_idx] = channel_info_result.payload
-                            _LOGGER.info(f"Updated channel {channel_idx} info: {channel_info_result.payload}")
-                            # Trigger coordinator update to refresh select entities
-                            coordinator.async_set_updated_data(coordinator.data)
+            # get_msg and raw SYNC_NEXT_MESSAGE consume the shared chat queue.
+            raw_data = prepared_args[0] if prepared_args else prepared_kwargs.get("data")
+            drains_messages = command_name == "get_msg" or (
+                command_name == "send"
+                and isinstance(raw_data, (bytes, bytearray))
+                and raw_data[:1] == b"\x0a"
+            )
+            if drains_messages and not coordinator.consume_incoming_messages:
+                return {"error": "Incoming message consumption is disabled"}
 
-                    # Mark contacts as dirty after add_contact or remove_contact so next ensure_contacts() will sync
-                    if command_name == "add_contact" and result.type != EventType.ERROR:
-                        api.mesh_core._contacts_dirty = True
-                        # Also add to coordinator and trigger immediate update
-                        contact_to_add = prepared_args[0]
-                        if contact_to_add and isinstance(contact_to_add, dict):
-                            pubkey = contact_to_add.get("public_key")
-                            if pubkey:
-                                # Mark as added to node
-                                contact_to_add["added_to_node"] = True
+            _LOGGER.debug("Executing %s args=%s kwargs=%s", command_name, prepared_args, prepared_kwargs)
+            needs_lease, waits_remote = _mesh_routing(command_name)
+            run = api.invoke if waits_remote else api.exchange
+            if needs_lease:
+                target = next(
+                    (arg for arg in [*prepared_args, *prepared_kwargs.values()] if isinstance(arg, dict)), None
+                )
+                coordinator.require_mesh_budget(
+                    classify_lane(_COMMAND_OPS.get(command_name, OP_STATUS), target),
+                    target,
+                )
+                async with api.mesh_lease():
+                    result = await run(command_name, *prepared_args, **prepared_kwargs)
+            else:
+                result = await run(command_name, *prepared_args, **prepared_kwargs)
 
-                                # Add to coordinator if not already present
-                                prefix = pubkey[:12]
-                                if prefix not in coordinator._contacts:
-                                    coordinator._contacts[prefix] = contact_to_add
+            # A status answered on request proves the node is reachable, just
+            # like a scheduled poll would; malformed answers (uptime 0) do not.
+            if (
+                command_name == "req_status_sync"
+                and isinstance(result, dict)
+                and result.get("uptime", 0)
+            ):
+                status_target = next(
+                    (arg for arg in [*prepared_args, *prepared_kwargs.values()] if isinstance(arg, dict)),
+                    None,
+                )
+                if status_target:
+                    coordinator.record_status_response(status_target.get("public_key", ""))
 
-                                # Mark contact as dirty so binary sensors update
-                                coordinator.mark_contact_dirty(prefix)
-
-                                # Create binary sensor entity if one doesn't exist yet
-                                try:
-                                    add_entities_cb = getattr(coordinator, "binary_sensor_async_add_entities", None)
-                                    if add_entities_cb:
-                                        sensor = create_contact_sensor(coordinator, contact_to_add)
-                                        if sensor:
-                                            add_entities_cb([sensor])
-                                except Exception as sensor_ex:
-                                    _LOGGER.warning("Failed to create binary sensor for contact %s: %s", prefix, sensor_ex)
-
-                                # Trigger immediate update
-                                updated_data = dict(coordinator.data) if coordinator.data else {}
-                                updated_data["contacts"] = coordinator.get_all_contacts()
-                                coordinator.async_set_updated_data(updated_data)
-                    elif command_name == "remove_contact" and result.type != EventType.ERROR:
-                        api.mesh_core._contacts_dirty = True
-                        # Also remove from SDK's internal contacts dict and coordinator
-                        contact_to_remove = prepared_args[0]
-                        if contact_to_remove and isinstance(contact_to_remove, dict):
-                            pubkey = contact_to_remove.get("public_key")
-                            if pubkey:
-                                # Remove from SDK
-                                if pubkey in api.mesh_core._contacts:
-                                    del api.mesh_core._contacts[pubkey]
-
-                                # Remove from coordinator and trigger immediate update
-                                prefix = pubkey[:12]
-                                if prefix in coordinator._contacts:
-                                    del coordinator._contacts[prefix]
-
-                                # Mark contact as dirty so binary sensors update
-                                coordinator.mark_contact_dirty(prefix)
-
-                                # Data-only mode: a demoted contact (added ->
-                                # discovered) becomes data-only, so its per-contact
-                                # binary_sensor must be removed. In data-only mode
-                                # nothing else deletes it -- the discovered-cleanup
-                                # paths only find an entity when one exists, and a
-                                # demoted contact's entity must go immediately rather
-                                # than wait for eviction/stale-cleanup. In full mode
-                                # the contact stays a valid discovered entity, so this
-                                # block is gated off and the entity is left untouched.
-                                # NOTE: this gate is the INVERSE of the discovered-
-                                # cleanup paths; data-only mode is exactly when the
-                                # entity must go. Discard the FULL public_key (the key
-                                # create_contact_sensor added), not the 12-hex prefix.
-                                if (
-                                    get_contact_discovery_mode(coordinator.config_entry)
-                                    == MODE_DATA_ONLY
-                                ):
-                                    coordinator.tracked_diagnostic_binary_contacts.discard(pubkey)
-                                    entity_registry = er.async_get(hass)
-                                    unique_id = f"{coordinator.config_entry.entry_id}_contact_{prefix}"
-                                    entity_id = entity_registry.async_get_entity_id(
-                                        "binary_sensor", DOMAIN, unique_id
-                                    )
-                                    if entity_id:
-                                        _LOGGER.info(
-                                            "Data-only mode: removing entity for demoted contact %s",
-                                            entity_id,
-                                        )
-                                        entity_registry.async_remove(entity_id)
-
-                                    # Telemetry sensors and the GPS tracker are created
-                                    # dynamically while a contact is added and have no
-                                    # other demote teardown. Sweep them too -- except
-                                    # for nodes with a tracked-device subscription,
-                                    # whose entities are subscription-backed and would
-                                    # recreate on the next response.
-                                    # Allowlist by unique_id SHAPE (prefix + suffix):
-                                    # a bare "contains pubkey" match would wrongly hit
-                                    # repeater-neighbor sensors (they embed OTHER
-                                    # nodes' pubkeys) and tracked-client entities.
-                                    if not _node_has_tracked_subscription(coordinator, prefix):
-                                        uid_prefix = (
-                                            f"{coordinator.config_entry.entry_id}_{prefix}_"
-                                        )
-                                        to_remove = [
-                                            e.entity_id
-                                            for e in er.async_entries_for_config_entry(
-                                                entity_registry,
-                                                coordinator.config_entry.entry_id,
-                                            )
-                                            if (e.unique_id or "").startswith(uid_prefix)
-                                            and (
-                                                e.unique_id.endswith("_telemetry")
-                                                or e.unique_id.endswith("_gps_tracker")
-                                            )
-                                        ]
-                                        for stale_entity_id in to_remove:
-                                            _LOGGER.info(
-                                                "Data-only mode: removing telemetry/GPS entity for demoted contact %s",
-                                                stale_entity_id,
-                                            )
-                                            entity_registry.async_remove(stale_entity_id)
-
-                                        # In-memory dedup maps: without these discards
-                                        # the managers keep updating deregistered
-                                        # entities and a same-session re-add will not
-                                        # recreate the sensors (same desync class as
-                                        # the tracked-set discard above).
-                                        tm = getattr(coordinator, "telemetry_manager", None)
-                                        if tm is not None:
-                                            for key in [
-                                                k for k in tm.discovered_sensors if k.startswith(prefix)
-                                            ]:
-                                                del tm.discovered_sensors[key]
-                                        dtm = getattr(coordinator, "device_tracker_manager", None)
-                                        if dtm is not None:
-                                            for key in [
-                                                k for k in dtm.discovered_trackers if k.startswith(prefix)
-                                            ]:
-                                                del dtm.discovered_trackers[key]
-
-                                updated_data = dict(coordinator.data) if coordinator.data else {}
-                                updated_data["contacts"] = coordinator.get_all_contacts()
-                                coordinator.async_set_updated_data(updated_data)
-
-                    # Normalize the SDK return value into a JSON-safe response.
-                    # Possible shapes:
-                    #   * Event with .payload dict — send_* / set_* commands
-                    #   * Plain dict — req_*_sync (awaited response payload)
-                    #   * list / scalar / str — wrapped as {"result": <value>}
-                    #   * None — req_*_sync on timeout / no response
-                    if hasattr(result, "payload") and isinstance(result.payload, dict):
-                        response = {
-                            k: (v.hex() if isinstance(v, bytes) else v)
-                            for k, v in result.payload.items()
-                        }
-                        _LOGGER.info(
-                            "Command result: %s with payload: %s",
-                            result.type, response,
-                        )
-                        if response:
-                            return response
-                        return
-                    if isinstance(result, dict):
-                        response = {
-                            k: (v.hex() if isinstance(v, bytes) else v)
-                            for k, v in result.items()
-                        }
-                        _LOGGER.info("Command result: %s", response)
-                        return response
-                    if result is None:
-                        _LOGGER.info(
-                            "Command %s returned no response", command_name,
-                        )
-                        return {"error": "no_response", "command": command_name}
-                    # Any other non-None shape (list / scalar / string) returned by
-                    # req_*_sync helpers — e.g. req_telemetry_sync (lpp list),
-                    # req_mma_sync / req_acl_sync, req_regions_sync (str). These are
-                    # primitives-only by construction, so wrap as-is for the caller.
-                    _LOGGER.info("Command result: %s", result)
-                    return {"result": result}
-
+            # Refresh SELF_INFO after commands that modify config values
+            # so HA sensors immediately reflect the new state.
+            if command_name in _SELF_INFO_COMMANDS and result.type != EventType.ERROR:
+                try:
+                    appstart_result = await api.exchange("send_appstart")
+                    api.cache_self_info_event(appstart_result)
                 except Exception as ex:
-                    _LOGGER.error("Error executing command %s: %s", command_name, ex)
+                    _LOGGER.warning(
+                        "Failed to refresh SELF_INFO after %s: %s",
+                        command_name, ex,
+                    )
 
-                # Only attempt with the first available API if no entry_id specified
-                if not entry_id:
-                    return
+            # Update coordinator channel info after set_channel
+            if command_name == "set_channel" and result.type != EventType.ERROR:
+                channel_idx = prepared_args[0]
+                # Fetch updated channel info
+                channel_info_result = await api.exchange("get_channel", channel_idx)
+                if channel_info_result.type != EventType.ERROR:
+                    coordinator._channel_info[channel_idx] = channel_info_result.payload
+                    _LOGGER.info(f"Updated channel {channel_idx} info: {channel_info_result.payload}")
+                    # Trigger coordinator update to refresh select entities
+                    coordinator.async_update_listeners()
 
-        _LOGGER.error("Failed to execute command on any device: %s", command_name)
+            # Mark contacts as dirty after add_contact or remove_contact so next ensure_contacts() will sync
+            if command_name == "add_contact" and result.type != EventType.ERROR:
+                api.mark_contacts_dirty()
+                # Also add to coordinator and trigger immediate update
+                contact_to_add = prepared_args[0]
+                if contact_to_add and isinstance(contact_to_add, dict):
+                    pubkey = contact_to_add.get("public_key")
+                    if pubkey:
+                        # Mark as added to node
+                        contact_to_add["added_to_node"] = True
 
-    def _record_cli_console(command_str: str, response: Any, entry_id: "str | None") -> None:
+                        # Add to coordinator if not already present
+                        prefix = pubkey[:12]
+                        if prefix not in coordinator._contacts:
+                            coordinator._contacts[prefix] = contact_to_add
+
+                        # Mark contact as dirty so binary sensors update
+                        coordinator.mark_contact_dirty(prefix)
+
+                        # Create binary sensor entity if one doesn't exist yet
+                        try:
+                            add_entities_cb = getattr(coordinator, "binary_sensor_async_add_entities", None)
+                            if add_entities_cb:
+                                sensor = create_contact_sensor(coordinator, contact_to_add)
+                                if sensor:
+                                    add_entities_cb([sensor])
+                        except Exception as sensor_ex:
+                            _LOGGER.warning("Failed to create binary sensor for contact %s: %s", prefix, sensor_ex)
+
+                        coordinator._publish_contacts()
+            elif command_name == "remove_contact" and result.type != EventType.ERROR:
+                api.mark_contacts_dirty()
+                # Also remove from SDK's internal contacts dict and coordinator
+                contact_to_remove = prepared_args[0]
+                if contact_to_remove and isinstance(contact_to_remove, dict):
+                    pubkey = contact_to_remove.get("public_key")
+                    if pubkey:
+                        # Remove from the node's cached contact table
+                        api.forget_contact(pubkey)
+
+                        # Remove from coordinator and trigger immediate update
+                        prefix = pubkey[:12]
+                        if prefix in coordinator._contacts:
+                            del coordinator._contacts[prefix]
+
+                        # Mark contact as dirty so binary sensors update
+                        coordinator.mark_contact_dirty(prefix)
+
+                        # Data-only mode is exactly when a demoted
+                        # contact (added -> discovered) must lose its
+                        # per-contact entities: nothing else deletes
+                        # them, and waiting for eviction or stale
+                        # cleanup is too late. In full mode the contact
+                        # stays a valid discovered entity, so this is
+                        # gated off. The coordinator owns the teardown.
+                        if (
+                            get_contact_discovery_mode(coordinator.config_entry)
+                            == MODE_DATA_ONLY
+                        ):
+                            _LOGGER.info(
+                                "Data-only mode: removing entities for demoted contact %s",
+                                prefix,
+                            )
+                            coordinator._remove_discovered_contact_entities(pubkey)
+
+                        coordinator._publish_contacts()
+
+            # Normalize the SDK return value into a JSON-safe response.
+            # Possible shapes:
+            #   * Event with .payload dict — send_* / set_* commands
+            #   * Plain dict — req_*_sync (awaited response payload)
+            #   * list / scalar / str — wrapped as {"result": <value>}
+            #   * None — req_*_sync on timeout / no response
+            if getattr(result, "type", None) == EventType.ERROR and not isinstance(result.payload, dict):
+                return {"error": "rejected", "command": command_name}
+            if hasattr(result, "payload") and isinstance(result.payload, dict):
+                response = {
+                    k: (v.hex() if isinstance(v, bytes) else v)
+                    for k, v in result.payload.items()
+                }
+                _LOGGER.info(
+                    "Command result: %s with payload: %s",
+                    result.type, response,
+                )
+                if result.type == EventType.ERROR:
+                    response.setdefault("error", "rejected")
+                    if len(response) == 1:
+                        response["command"] = command_name
+                    return response
+                if response:
+                    return response
+                event_type = getattr(result.type, "value", result.type)
+                return {"event": str(event_type), "command": command_name}
+            if isinstance(result, dict):
+                response = {
+                    k: (v.hex() if isinstance(v, bytes) else v)
+                    for k, v in result.items()
+                }
+                _LOGGER.info("Command result: %s", response)
+                return response
+            if result is None:
+                _LOGGER.info(
+                    "Command %s returned no response", command_name,
+                )
+                return {"error": "no_response", "command": command_name}
+            # Any other non-None shape (list / scalar / string) returned by
+            # req_*_sync helpers — e.g. req_telemetry_sync (lpp list),
+            # req_mma_sync / req_acl_sync, req_regions_sync (str). These are
+            # primitives-only by construction, so wrap as-is for the caller.
+            _LOGGER.info("Command result: %s", result)
+            return {"result": result}
+
+        except HomeAssistantError:
+            raise
+        except Exception as ex:
+            _LOGGER.error("Error executing command %s: %s", command_name, ex)
+            return {"error": "exception", "command": command_name, "detail": str(ex)}
+
+    def _record_cli_console(call: ServiceCall, response: Any) -> None:
         """Record a command/response pair to the console and fire the event.
 
         Shared by execute_command / execute_command_ui when record_to_console is
@@ -1083,16 +1395,20 @@ async def async_setup_services(hass: HomeAssistant) -> None:
         is_error = response is None or (
             isinstance(response, dict) and "error" in response
         )
-        coordinator = _resolve_console_coordinator(entry_id)
+        command_str = call.data[ATTR_COMMAND]
+        coordinator = _resolve_console_coordinator(call)
+        expose_secrets = getattr(getattr(coordinator, "settings", None), "expose_secrets", False) is True
+        response = sanitize_event_data(response, redact=not expose_secrets)
         if coordinator is not None:
             coordinator.record_cli_console(command_str, response, is_error)
-        hass.bus.async_fire(EVENT_CLI_RESPONSE, {
-            "command": command_str,
-            "response": response,
-            "is_error": is_error,
-            "entry_id": entry_id,
-            "timestamp": int(time.time()),
-        })
+        fire_cli_response(
+            hass,
+            getattr(coordinator, "config_entry", None),
+            command=command_str,
+            response=response,
+            is_error=is_error,
+            requested_entry_id=call.data.get(ATTR_ENTRY_ID),
+        )
 
     async def async_execute_command_service(call: ServiceCall):
         """Handle execute command service call.
@@ -1104,9 +1420,7 @@ async def async_setup_services(hass: HomeAssistant) -> None:
         """
         response = await _async_run_command(call)
         if call.data.get(ATTR_RECORD_TO_CONSOLE):
-            _record_cli_console(
-                call.data[ATTR_COMMAND], response, call.data.get(ATTR_ENTRY_ID)
-            )
+            _record_cli_console(call, response)
         return response
 
     async def async_execute_command_ui_service(call: ServiceCall):
@@ -1116,7 +1430,7 @@ async def async_setup_services(hass: HomeAssistant) -> None:
         record_to_console through so the CLI Console Run button (which sets the
         flag) captures the response in the transcript.
         """
-        entry_id, error = _resolve_ui_entry_id(hass, call.data.get(ATTR_ENTRY_ID))
+        entry_id, _coordinator, error = resolve_target(hass, call, refuse_ambiguous=True)
         if error:
             return error
         record_to_console = call.data.get(ATTR_RECORD_TO_CONSOLE, False)
@@ -1166,25 +1480,10 @@ async def async_setup_services(hass: HomeAssistant) -> None:
 
         return response
 
-    def _resolve_console_coordinator(entry_id: "str | None") -> Any:
-        """Pick the coordinator a CLI console command should record against.
-
-        Mirrors execute_command's target selection: the entry_id coordinator
-        when specified, otherwise the first connected one. Returns None when no
-        suitable coordinator is found.
-        """
-        first_connected = None
-        for config_entry_id, coordinator in hass.data[DOMAIN].items():
-            if not hasattr(coordinator, "api"):
-                continue
-            if entry_id and entry_id != config_entry_id:
-                continue
-            if entry_id:
-                return coordinator
-            api = coordinator.api
-            if first_connected is None and api and api.connected:
-                first_connected = coordinator
-        return first_connected
+    def _resolve_console_coordinator(call: ServiceCall) -> Any:
+        """Pick the coordinator a CLI console command recorded against."""
+        _entry_id, coordinator, _error = resolve_target(hass, call, prefer_connected=True)
+        return coordinator
 
     async def async_cli_clear_service(call: ServiceCall) -> None:
         """Clear the CLI console transcript.
@@ -1254,24 +1553,13 @@ async def async_setup_services(hass: HomeAssistant) -> None:
 
     async def async_add_selected_contact_service(call: ServiceCall) -> None:
         """Add the contact selected in the discovered contact select entity."""
-        entry_id = call.data.get(ATTR_ENTRY_ID)
-
-        # Find the discovered contact select entity for this entry_id
-        # If entry_id not specified, look for first available
-        select_entity_id = None
-        if entry_id:
-            # Look for entity with matching unique_id
-            registry = er.async_get(hass)
-            for entity in registry.entities.values():
-                if entity.unique_id == f"{entry_id}_discovered_contact_select":
-                    select_entity_id = entity.entity_id
-                    break
-        else:
-            # Find first discovered contact select entity
-            for state in hass.states.async_all():
-                if state.entity_id.startswith("select.") and "discovered_contact" in state.entity_id:
-                    select_entity_id = state.entity_id
-                    break
+        entry_id, _coordinator, error = resolve_target(hass, call, refuse_ambiguous=True)
+        if error:
+            raise HomeAssistantError(error["error"])
+        registry = er.async_get(hass)
+        select_entity_id = registry.async_get_entity_id(
+            "select", DOMAIN, f"{entry_id}_discovered_contact_select"
+        )
 
         if not select_entity_id:
             _LOGGER.error("Discovered contact select entity not found")
@@ -1304,24 +1592,13 @@ async def async_setup_services(hass: HomeAssistant) -> None:
 
     async def async_remove_selected_contact_service(call: ServiceCall) -> None:
         """Remove the contact selected in the added contact select entity."""
-        entry_id = call.data.get(ATTR_ENTRY_ID)
-
-        # Find the added contact select entity for this entry_id
-        # If entry_id not specified, look for first available
-        select_entity_id = None
-        if entry_id:
-            # Look for entity with matching unique_id
-            registry = er.async_get(hass)
-            for entity in registry.entities.values():
-                if entity.unique_id == f"{entry_id}_added_contact_select":
-                    select_entity_id = entity.entity_id
-                    break
-        else:
-            # Find first added contact select entity
-            for state in hass.states.async_all():
-                if state.entity_id.startswith("select.") and "added_contact" in state.entity_id:
-                    select_entity_id = state.entity_id
-                    break
+        entry_id, _coordinator, error = resolve_target(hass, call, refuse_ambiguous=True)
+        if error:
+            raise HomeAssistantError(error["error"])
+        registry = er.async_get(hass)
+        select_entity_id = registry.async_get_entity_id(
+            "select", DOMAIN, f"{entry_id}_added_contact_select"
+        )
 
         if not select_entity_id:
             _LOGGER.error("Added contact select entity not found")
@@ -1357,116 +1634,102 @@ async def async_setup_services(hass: HomeAssistant) -> None:
         entry_id = call.data.get(ATTR_ENTRY_ID)
         pubkey_prefix = call.data.get(ATTR_PUBKEY_PREFIX)
 
+        entry_id, coordinator, error = resolve_target(
+            hass, call, refuse_ambiguous=not pubkey_prefix
+        )
+        if error:
+            raise HomeAssistantError(error["error"])
+
         # If pubkey_prefix not provided, get from discovered contact select entity
         if not pubkey_prefix:
-            select_entity_id = None
-            if entry_id:
-                registry = er.async_get(hass)
-                for entity in registry.entities.values():
-                    if entity.unique_id == f"{entry_id}_discovered_contact_select":
-                        select_entity_id = entity.entity_id
-                        break
-            else:
-                for state in hass.states.async_all():
-                    if state.entity_id.startswith("select.") and "discovered_contact" in state.entity_id:
-                        select_entity_id = state.entity_id
-                        break
-
-            if not select_entity_id:
-                _LOGGER.error("Discovered contact select entity not found and no pubkey_prefix provided")
-                return
-
-            select_entity = hass.states.get(select_entity_id)
-            if not select_entity:
-                _LOGGER.error(f"Could not get state for {select_entity_id}")
-                return
-
-            selected_option = select_entity.state
-            if not selected_option or selected_option in [SELECT_NO_CONTACTS, SELECT_NO_DISCOVERED]:
-                _LOGGER.error("No contact selected")
-                return
-
-            pubkey_prefix = extract_pubkey_from_selection(selected_option)
+            registry = er.async_get(hass)
+            select_entity_id = registry.async_get_entity_id(
+                "select", DOMAIN, f"{entry_id}_discovered_contact_select"
+            )
+            select_entity = hass.states.get(select_entity_id) if select_entity_id else None
+            selected_option = select_entity.state if select_entity else None
+            if selected_option in (SELECT_NO_CONTACTS, SELECT_NO_DISCOVERED):
+                selected_option = None
+            pubkey_prefix = (
+                extract_pubkey_from_selection(selected_option) if selected_option else None
+            )
             if not pubkey_prefix:
-                _LOGGER.error(f"Could not parse pubkey from selection: {selected_option}")
-                return
+                raise ServiceValidationError(
+                    translation_domain=DOMAIN,
+                    translation_key="discovered_contact_not_selected",
+                )
 
-        # Find coordinator for this entry_id or use first available
-        coordinator = None
-        if entry_id:
-            coordinator = hass.data[DOMAIN].get(entry_id)
-        else:
-            for config_entry_id, coord in hass.data[DOMAIN].items():
-                if hasattr(coord, 'api'):
-                    coordinator = coord
-                    break
-
-        if not coordinator:
-            _LOGGER.error("Could not find coordinator")
-            return
-
-        # Find the full public key from discovered contacts
-        full_pubkey = None
-        for pubkey, contact in coordinator._discovered_contacts.items():
-            if pubkey.startswith(pubkey_prefix):
-                full_pubkey = pubkey
-                break
-
-        if not full_pubkey:
-            _LOGGER.error(f"Discovered contact not found with prefix: {pubkey_prefix}")
-            return
+        matches = [
+            key for key in coordinator._discovered_contacts
+            if key.startswith(pubkey_prefix)
+        ]
+        if not matches:
+            raise ServiceValidationError(
+                translation_domain=DOMAIN,
+                translation_key="discovered_contact_not_found",
+                translation_placeholders={"prefix": pubkey_prefix},
+            )
+        if len(matches) > 1:
+            raise ServiceValidationError(
+                translation_domain=DOMAIN,
+                translation_key="discovered_contact_ambiguous",
+                translation_placeholders={
+                    "prefix": pubkey_prefix, "count": str(len(matches)),
+                },
+            )
+        full_pubkey = matches[0]
+        pubkey_prefix = full_pubkey[:12]
 
         # Remove from discovered contacts
         contact_name = coordinator._discovered_contacts[full_pubkey].get("adv_name", "Unknown")
         del coordinator._discovered_contacts[full_pubkey]
         _LOGGER.info(f"Removed discovered contact: {contact_name} ({pubkey_prefix})")
 
-        # Save to storage
-        try:
-            await coordinator._store.async_save(coordinator._discovered_contacts)
-        except Exception as ex:
-            _LOGGER.error(f"Error saving discovered contacts: {ex}")
+        coordinator._save_discovered_contacts()
 
         # Mark contact as dirty so binary sensors update
         coordinator.mark_contact_dirty(pubkey_prefix)
 
-        # Trigger coordinator update
-        updated_data = dict(coordinator.data) if coordinator.data else {}
-        updated_data["contacts"] = coordinator.get_all_contacts()
-        coordinator.async_set_updated_data(updated_data)
+        # A contact on the node keeps its entities: it shares the contact
+        # sensor's unique_id with its discovered record, so only the stale
+        # record goes; before the node's contact list has been read, any
+        # contact may be on the node, so the removal of its entities waits for
+        # the first refresh that has the list. Otherwise the coordinator
+        # removes the contact sensor and, unless a tracking subscription owns
+        # them, the node's telemetry and GPS-tracker entities. In data-only/off
+        # modes there is no contact sensor and that part is a no-op.
+        if coordinator.may_remove_discovered_entities(full_pubkey):
+            coordinator._remove_discovered_contact_entities(full_pubkey)
+        else:
+            coordinator.defer_discovered_teardown(full_pubkey)
 
-        # Remove the binary sensor entity for this contact. Removal runs
-        # unconditionally: in data-only/off modes discovered contacts have no
-        # entity, so async_get_entity_id returns None and this is a no-op (and
-        # also clears any entity orphaned by a prior mode switch).
-        # Post-PR-#236 contact unique_ids are scoped by entry_id; the migration
-        # at __init__.py:_migrate_unique_ids_scope_contact_diagnostics guarantees
-        # every existing entity uses this format.
-        entity_registry = er.async_get(hass)
-        unique_id = f"{coordinator.config_entry.entry_id}_contact_{pubkey_prefix}"
-        entity_id = entity_registry.async_get_entity_id(
-            "binary_sensor", DOMAIN, unique_id
-        )
-        if entity_id:
-            _LOGGER.info(f"Removing binary sensor entity: {entity_id}")
-            entity_registry.async_remove(entity_id)
+        coordinator._publish_contacts()
 
-    # Register the contact management services
-    hass.services.async_register(
+    # Register the contact management services. Both run add_contact /
+    # remove_contact on the radio, so they are admin services like the
+    # execute_command they delegate to.
+    async_register_admin_service(
+        hass,
         DOMAIN,
         SERVICE_ADD_SELECTED_CONTACT,
         async_add_selected_contact_service,
         schema=UI_MESSAGE_SCHEMA,
     )
 
-    hass.services.async_register(
+    async_register_admin_service(
+        hass,
         DOMAIN,
         SERVICE_REMOVE_SELECTED_CONTACT,
         async_remove_selected_contact_service,
         schema=UI_MESSAGE_SCHEMA,
     )
 
-    hass.services.async_register(
+    # The three contact cleanup services delete entities and stored contact
+    # data. Home Assistant lets only administrators delete a registry entity,
+    # so these are admin services too; a call with no user (an automation)
+    # still runs.
+    async_register_admin_service(
+        hass,
         DOMAIN,
         SERVICE_REMOVE_DISCOVERED_CONTACT,
         async_remove_discovered_contact_service,
@@ -1477,28 +1740,38 @@ async def async_setup_services(hass: HomeAssistant) -> None:
     )
 
     async def async_cleanup_unavailable_contacts_service(call: ServiceCall) -> None:
-        """Remove all unavailable MeshCore contact binary sensors."""
+        """Remove unavailable per-contact binary sensors.
+
+        Only the per-contact diagnostic sensors, identified by their registry
+        owner and unique_id: a message entity, a fault flag or a broker sensor
+        is not a contact, and an unavailable one is not rubbish to sweep up.
+        Without an entry_id every entry is cleaned, as it always has been.
+        """
         entry_id = call.data.get(ATTR_ENTRY_ID)
 
         entity_registry = er.async_get(hass)
         removed_count = 0
 
         for entity in list(entity_registry.entities.values()):
-            if entity.platform == DOMAIN and entity.domain == "binary_sensor":
-                # If entry_id specified, only clean for that device
-                if entry_id and not entity.unique_id.startswith(entry_id):
-                    continue
+            if entry_id and entity.config_entry_id != entry_id:
+                continue
+            if not _is_contact_sensor(entity):
+                continue
 
-                # Check if entity is unavailable
-                state = hass.states.get(entity.entity_id)
-                if state and state.state == "unavailable":
-                    _LOGGER.info(f"Removing unavailable entity: {entity.entity_id}")
-                    entity_registry.async_remove(entity.entity_id)
-                    removed_count += 1
+            # Check if entity is unavailable
+            state = hass.states.get(entity.entity_id)
+            if state and state.state == "unavailable":
+                _LOGGER.info(f"Removing unavailable entity: {entity.entity_id}")
+                entity_registry.async_remove(entity.entity_id)
+                removed_count += 1
+                owner = hass.data.get(DOMAIN, {}).get(entity.config_entry_id)
+                if hasattr(owner, "forget_contact_sensor"):
+                    owner.forget_contact_sensor(entity.unique_id.rsplit("_", 1)[-1])
 
         _LOGGER.info(f"Removed {removed_count} unavailable MeshCore contact sensors")
 
-    hass.services.async_register(
+    async_register_admin_service(
+        hass,
         DOMAIN,
         SERVICE_CLEANUP_UNAVAILABLE_CONTACTS,
         async_cleanup_unavailable_contacts_service,
@@ -1519,17 +1792,13 @@ async def async_setup_services(hass: HomeAssistant) -> None:
         if entry_id:
             coordinator = hass.data[DOMAIN].get(entry_id)
         else:
-            for config_entry_id, coord in hass.data[DOMAIN].items():
+            for coord in hass.data[DOMAIN].values():
                 if hasattr(coord, "api"):
                     coordinator = coord
                     break
 
         if not coordinator:
             _LOGGER.error("Could not find coordinator")
-            return
-
-        if not coordinator._discovered_contacts:
-            _LOGGER.info("No discovered contacts to clear")
             return
 
         days_threshold = call.data.get("days_threshold")
@@ -1546,7 +1815,12 @@ async def async_setup_services(hass: HomeAssistant) -> None:
             # returns None and the removal is a no-op; the dict clear below is
             # the whole operation. Running it in every mode also clears any
             # entity orphaned by a prior mode switch.
+            # Before the node's contact list is read, every contact may be on
+            # the node: drop the records, keep the entities.
             for public_key in list(coordinator._discovered_contacts.keys()):
+                if not coordinator.may_remove_discovered_entities(public_key):
+                    coordinator.defer_discovered_teardown(public_key)
+                    continue
                 pubkey_prefix = public_key[:12]
                 coordinator.tracked_diagnostic_binary_contacts.discard(public_key)
 
@@ -1561,19 +1835,14 @@ async def async_setup_services(hass: HomeAssistant) -> None:
                     entity_registry.async_remove(entity_id)
 
             coordinator._discovered_contacts.clear()
+            coordinator._save_discovered_contacts()
+            coordinator._publish_contacts()
 
-            try:
-                await coordinator._store.async_save(coordinator._discovered_contacts)
-            except Exception as ex:
-                _LOGGER.error(f"Error saving discovered contacts: {ex}")
-
-            updated_data = dict(coordinator.data) if coordinator.data else {}
-            updated_data["contacts"] = coordinator.get_all_contacts()
-            coordinator.async_set_updated_data(updated_data)
-
+            await coordinator._cleanup_stale_discovered_contacts(365)
             _LOGGER.info(f"Cleared {removed_count} discovered contacts")
 
-    hass.services.async_register(
+    async_register_admin_service(
+        hass,
         DOMAIN,
         SERVICE_CLEAR_DISCOVERED_CONTACTS,
         async_clear_discovered_contacts_service,
@@ -1590,17 +1859,10 @@ async def async_setup_services(hass: HomeAssistant) -> None:
     # companion integrations don't have to string-scrape execute_command output.
     # See docs/docs/companion-integration-api.md for the published surface.
 
-    def _resolve_coordinator(entry_id: Optional[str]) -> Any:
-        """Locate a MeshCore coordinator by entry_id, or the first available one."""
-        if entry_id:
-            coord = hass.data[DOMAIN].get(entry_id)
-            if coord is not None and hasattr(coord, "api"):
-                return coord
-            return None
-        for _eid, coord in hass.data[DOMAIN].items():
-            if hasattr(coord, "api"):
-                return coord
-        return None
+    def _resolve_coordinator(call: ServiceCall) -> Any:
+        """Locate the coordinator a query service should read from."""
+        _entry_id, coordinator, _error = resolve_target(hass, call)
+        return coordinator
 
     async def async_get_contacts_service(call: ServiceCall) -> dict:
         """Return the device's known contacts as a structured list.
@@ -1611,8 +1873,7 @@ async def async_setup_services(hass: HomeAssistant) -> None:
         the coordinator; ``out_path_hash_mode`` is backfilled for older
         records via ``_ensure_contact_compat``.
         """
-        entry_id = call.data.get(ATTR_ENTRY_ID)
-        coordinator = _resolve_coordinator(entry_id)
+        coordinator = _resolve_coordinator(call)
         if coordinator is None:
             return {"contacts": [], "error": "no_coordinator"}
 
@@ -1656,7 +1917,6 @@ async def async_setup_services(hass: HomeAssistant) -> None:
         via ``get_contacts`` and the dropdown -- pubkeys are mesh-advertised,
         not secret -- so this opens no new data-exposure surface.
         """
-        entry_id = call.data.get(ATTR_ENTRY_ID)
         pubkey_prefix = call.data.get(ATTR_PUBKEY_PREFIX)
         # Defense-in-depth for direct / non-schema callers: an empty or 1-char
         # prefix would match an arbitrary contact (str.startswith("") is always
@@ -1664,7 +1924,7 @@ async def async_setup_services(hass: HomeAssistant) -> None:
         # this inline guard protects callers that bypass schema validation.
         if not pubkey_prefix or len(pubkey_prefix) < 2:
             return {"contact": None, "error": "invalid_prefix"}
-        coordinator = _resolve_coordinator(entry_id)
+        coordinator = _resolve_coordinator(call)
         if coordinator is None:
             return {"contact": None, "error": "no_coordinator"}
 
@@ -1710,8 +1970,7 @@ async def async_setup_services(hass: HomeAssistant) -> None:
         (empty name or ``(unused)``) are filtered out. The shared secret is
         never returned — only its presence via ``shared_secret_present``.
         """
-        entry_id = call.data.get(ATTR_ENTRY_ID)
-        coordinator = _resolve_coordinator(entry_id)
+        coordinator = _resolve_coordinator(call)
         if coordinator is None:
             return {"channels": [], "error": "no_coordinator"}
 
@@ -1772,17 +2031,18 @@ async def async_setup_services(hass: HomeAssistant) -> None:
             completes reliably in production meshes.
           * Every failure mode returns a structured ``{"trace": null,
             "error": "..."}`` dict so automations never see an exception.
+            The one exception is the governed traffic policy refusing the
+            send, which raises like every other metered service call.
         """
-        entry_id = call.data.get(ATTR_ENTRY_ID)
         pubkey_prefix = call.data[ATTR_PUBKEY_PREFIX]
         requested_timeout_s = float(call.data.get("timeout", 15))
 
-        coordinator = _resolve_coordinator(entry_id)
+        coordinator = _resolve_coordinator(call)
         if coordinator is None:
             return {"trace": None, "error": "no_coordinator"}
 
         api = coordinator.api
-        if not api or not api.connected or not api.mesh_core:
+        if not api or not api.connected:
             return {"trace": None, "error": "not_connected"}
 
         # Prefer coordinator.get_contact_by_prefix (searches added +
@@ -1809,47 +2069,38 @@ async def async_setup_services(hass: HomeAssistant) -> None:
         if not public_key:
             return {"trace": None, "error": "contact_missing_pubkey"}
 
-        mesh_core = api.mesh_core
         tag = random.randint(0, 0xFFFFFFFF)
 
         out_path_len = contact.get("out_path_len", -1)
+        coordinator.require_mesh_budget(classify_lane(OP_TRACE, contact), contact)
         out_path_hash_mode = contact.get("out_path_hash_mode", 0)
         out_path_hex = contact.get("out_path", "") or ""
 
         # ── Flood contact: run path discovery first ──
         if out_path_len == -1:
             try:
-                dst_bytes = bytes.fromhex(public_key)
+                # Validated here so a malformed key keeps its own error code.
+                bytes.fromhex(public_key)
             except (ValueError, TypeError) as ex:
                 _LOGGER.error("trace: bad pubkey hex for path discovery: %s", ex)
                 return {"trace": None, "error": "contact_missing_pubkey"}
 
-            # Pre-register the PATH_RESPONSE listener so the response can't
-            # arrive and be dispatched before our subscription is live.
-            # Filter by pubkey_pre so concurrent path-discovery traffic
-            # for other contacts can't satisfy this wait. Mirrors
-            # Remote-Terminal-for-MeshCore's approach.
-            path_response_task = asyncio.create_task(
-                mesh_core.dispatcher.wait_for_event(
-                    EventType.PATH_RESPONSE,
-                    attribute_filters={"pubkey_pre": pubkey_prefix},
-                    timeout=30.0,  # outer safety; real bound applied below
-                )
-            )
-
-            pd_data = b"\x34\x00" + dst_bytes
+            # The session arms the PATH_RESPONSE listener before it sends and
+            # filters on the resolved contact's own 12-hex prefix -- the form
+            # the firmware echoes back -- so a 6-character request matches its
+            # reply instead of timing out. The 15s floor is kept: two-hop flood
+            # round-trips routinely run 5-12s under real LoRa conditions.
             try:
-                send_result = await mesh_core.commands.send(
-                    pd_data,
-                    [EventType.MSG_SENT, EventType.ERROR],
+                send_result, path_event = await api.path_discovery(
+                    contact,
+                    min_timeout=15.0,
+                    max_timeout=30.0,
                 )
             except Exception as ex:
-                path_response_task.cancel()
                 _LOGGER.error("trace: path discovery send raised: %s", ex)
                 return {"trace": None, "error": "path_discovery_failed"}
 
             if send_result is None:
-                path_response_task.cancel()
                 return {
                     "trace": None,
                     "error": "path_discovery_failed",
@@ -1857,7 +2108,6 @@ async def async_setup_services(hass: HomeAssistant) -> None:
                 }
 
             if getattr(send_result, "type", None) == EventType.ERROR:
-                path_response_task.cancel()
                 # Firmware PacketType.ERROR carries {"error_code",
                 # "code_string"} when mapped, or {"reason"} for reader
                 # parse-failures. Accept either shape.
@@ -1877,29 +2127,6 @@ async def async_setup_services(hass: HomeAssistant) -> None:
                     "reason": reason,
                 }
 
-            # MSG_SENT — firmware accepted and broadcast the request.
-            # Apply a 15s floor on the PATH_RESPONSE wait — two-hop flood
-            # round-trips routinely run 5-12s under real LoRa conditions,
-            # and a shorter timeout gives up before the mesh has had time
-            # to answer. Honour firmware's suggested_timeout if it ever
-            # exceeds 15s.
-            suggested_ms = 0
-            if isinstance(send_result.payload, dict):
-                suggested_ms = send_result.payload.get("suggested_timeout", 0) or 0
-            pd_timeout = max(suggested_ms / 800.0, 15.0)
-
-            try:
-                path_event = await asyncio.wait_for(
-                    path_response_task, timeout=pd_timeout,
-                )
-            except asyncio.TimeoutError:
-                path_response_task.cancel()
-                path_event = None
-            except Exception as ex:
-                path_response_task.cancel()
-                _LOGGER.error("trace: PATH_RESPONSE wait raised: %s", ex)
-                return {"trace": None, "error": "path_discovery_failed"}
-
             if path_event is None:
                 return {"trace": None, "error": "path_discovery_timeout"}
 
@@ -1913,7 +2140,7 @@ async def async_setup_services(hass: HomeAssistant) -> None:
                 }
 
             out_path_hash_len = discovered.get("out_path_hash_len", 1)
-            out_path_hash_mode = {1: 0, 2: 1, 4: 2}.get(out_path_hash_len, 0)
+            out_path_hash_mode = {1: 0, 2: 1, 3: 2, 4: 3}.get(out_path_hash_len, 0)
             out_path_hex = discovered.get("out_path", "") or ""
 
         # ── Build the round-trip 1-byte-hash path ──
@@ -1926,7 +2153,7 @@ async def async_setup_services(hass: HomeAssistant) -> None:
         if not target_hash_hex:
             return {"trace": None, "error": "contact_missing_pubkey"}
 
-        stored_hop_width = {0: 2, 1: 4, 2: 8}.get(out_path_hash_mode, 2)
+        stored_hop_width = (out_path_hash_mode + 1) * 2
         outbound_hops = []
         for i in range(out_path_len):
             start = i * stored_hop_width
@@ -1952,8 +2179,8 @@ async def async_setup_services(hass: HomeAssistant) -> None:
         # ── Send trace and await TRACE_DATA with our tag ──
         start_time = time.monotonic()
         try:
-            send_result = await mesh_core.commands.send_trace(
-                0, tag, flags, trace_path_bytes
+            send_result = await api.exchange(
+                "send_trace", 0, tag, flags, trace_path_bytes
             )
         except Exception as ex:
             _LOGGER.error("trace: send_trace raised: %s", ex)
@@ -1965,23 +2192,13 @@ async def async_setup_services(hass: HomeAssistant) -> None:
                 reason = send_result.payload.get("reason", "unknown")
             return {"trace": None, "error": reason}
 
-        # Bound the TRACE_DATA wait using (in order of preference) the
-        # user's requested timeout, the device's self-reported suggested
-        # timeout, and sensible floor/ceiling. Use firmware-suggested *1.2
-        # like ws_trace so near-timeout responses aren't cut off.
-        self_info = getattr(api, "self_info", None) or {}
-        fw_suggested_ms = self_info.get("suggested_timeout", 15000) if isinstance(self_info, dict) else 15000
-        try:
-            fw_suggested_s = float(fw_suggested_ms) / 1000.0 * 1.2
-        except Exception:
-            fw_suggested_s = 18.0
-        effective_timeout = min(max(requested_timeout_s, fw_suggested_s, 5.0), 60.0)
+        effective_timeout = min(max(requested_timeout_s, 5.0), 60.0)
 
         try:
-            trace_event = await mesh_core.dispatcher.wait_for_event(
+            trace_event = await api.wait_for(
                 EventType.TRACE_DATA,
-                attribute_filters={"tag": tag},
-                timeout=effective_timeout,
+                {"tag": tag},
+                effective_timeout,
             )
         except Exception as ex:
             _LOGGER.error("trace: awaiting TRACE_DATA raised: %s", ex)
@@ -2075,9 +2292,9 @@ async def async_unload_services(hass: HomeAssistant) -> None:
 def create_service_call(
     domain: str,
     service: str,
-    data: Optional[Dict[str, Any]] = None,
-    hass: Optional[HomeAssistant] = None,
-    context: Optional[Context] = None,
+    data: dict[str, Any] | None = None,
+    hass: HomeAssistant | None = None,
+    context: Context | None = None,
 ) -> ServiceCall:
     """Returns a ServiceCall instance compatible with the current Home Assistant version.
     

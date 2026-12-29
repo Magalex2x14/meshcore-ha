@@ -57,6 +57,9 @@ ATTR_MESSAGE: Final = "message"
 ATTR_COMMAND: Final = "command"
 ATTR_ENTRY_ID: Final = "entry_id"
 ATTR_SCOPE: Final = "scope"
+# When set on send_channel_message, text over the firmware budget is cut to fit
+# instead of refusing the send.
+ATTR_TRUNCATE: Final = "truncate"
 # When set on execute_command / execute_command_ui, the command/response pair is
 # recorded to the CLI Console transcript and the meshcore_cli_response event fires.
 ATTR_RECORD_TO_CONSOLE: Final = "record_to_console"
@@ -68,6 +71,7 @@ PLATFORM_MESSAGE: Final = "message"
 ENTITY_DOMAIN_BINARY_SENSOR: Final = "binary_sensor"
 ENTITY_DOMAIN_SENSOR: Final = "sensor"
 ENTITY_DOMAIN_BUTTON: Final = "button"
+ENTITY_DOMAIN_UPDATE: Final = "update"
 DEFAULT_DEVICE_NAME: Final = "meshcore"
 MESSAGES_SUFFIX: Final = "messages"
 CONTACT_SUFFIX: Final = "contact"
@@ -119,9 +123,11 @@ CONTACT_DISCOVERY_MODES: Final = (MODE_FULL, MODE_DATA_ONLY, MODE_OFF)
 
 
 def get_contact_discovery_mode(config_entry) -> str:
-    """Return the contact-discovery mode from entry data (default full)."""
-    return config_entry.data.get(
-        CONF_CONTACT_DISCOVERY_MODE, DEFAULT_CONTACT_DISCOVERY_MODE
+    """Return the contact-discovery mode, options before data (default full)."""
+    from .config import get_conf
+
+    return get_conf(
+        config_entry, CONF_CONTACT_DISCOVERY_MODE, DEFAULT_CONTACT_DISCOVERY_MODE
     )
 
 
@@ -206,15 +212,31 @@ CONNECTION_TIMEOUT: Final = 10  # seconds
 RATE_LIMITER_CAPACITY: Final = 20
 RATE_LIMITER_REFILL_RATE_SECONDS: Final = 120
 
+# Mesh traffic policy. "legacy" keeps every scheduling and rate-limiting number
+# the integration has always used; "governed" applies the cost-weighted budget
+# and the node schedule described in traffic.py.
+CONF_TRAFFIC_POLICY: Final = "traffic_policy"
+# What an entry without the setting runs, so existing installs keep legacy.
+DEFAULT_TRAFFIC_POLICY: Final = "legacy"
+# What a newly created entry is given.
+NEW_ENTRY_TRAFFIC_POLICY: Final = "governed"
+
 # RX_LOG correlation cache settings
 RX_LOG_CACHE_MAX_SIZE: Final = 200
 RX_LOG_CACHE_TTL_SECONDS: Final = 20.0
+
+# Advert path cache, LRU-bounded so contact churn can't grow it indefinitely
+ADVERT_PATH_CACHE_MAX_SIZE: Final = 1000
 
 # Adaptive poll-wait for incoming channel message RX_LOG correlation
 CONF_ADAPTIVE_POLL_WAIT: Final = "adaptive_poll_wait"
 
 # Flood scope allowlist (comma-separated region names, e.g. "pl-mz, pl-waw")
 CONF_FLOOD_SCOPES: Final = "flood_scopes"
+
+# Forward node secrets (private key export, channel secrets) to the event bus
+# and to MQTT instead of redacting them. Off unless the user opts in.
+CONF_EXPOSE_SECRETS: Final = "expose_secrets"
 
 # Sensor availability timeout multiplier
 SENSOR_AVAILABILITY_TIMEOUT_MULTIPLIER: Final = 3

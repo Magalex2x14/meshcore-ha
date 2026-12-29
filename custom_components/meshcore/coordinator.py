@@ -6,68 +6,78 @@ import logging
 import random
 import time
 from collections import deque
+from collections.abc import Callable
 from datetime import timedelta
-from typing import Any, Dict
+from typing import Any
 
-from cachetools import TTLCache
-
+from cachetools import LRUCache, TTLCache
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
-from homeassistant.helpers.storage import Store
+from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers.storage import Store
+from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
 from meshcore.events import Event, EventType
 
-from .rate_limiter import TokenBucket
+from .config import Settings, get_conf
 from .const import (
+    ADVERT_PATH_CACHE_MAX_SIZE,
+    AUTO_DISABLE_HOURS,
+    CLI_CONSOLE_MAX_LINES,
+    CONF_CLIENT_DISABLE_PATH_RESET,
+    CONF_CLIENT_UPDATE_INTERVAL,
     CONF_CONSUME_INCOMING_MESSAGES,
+    CONF_DEVICE_DISABLED,
     CONF_NAME,
     CONF_PUBKEY,
-    DOMAIN,
-    CONF_REPEATER_SUBSCRIPTIONS,
-    CONF_REPEATER_PASSWORD,
-    CONF_REPEATER_UPDATE_INTERVAL,
     CONF_REPEATER_DISABLE_PATH_RESET,
-    DEFAULT_REPEATER_UPDATE_INTERVAL,
-    CONF_TRACKED_CLIENTS,
-    CONF_CLIENT_UPDATE_INTERVAL,
-    CONF_CLIENT_DISABLE_PATH_RESET,
-    DEFAULT_CLIENT_UPDATE_INTERVAL,
-    MAX_REPEATER_FAILURES_BEFORE_LOGIN,
-    REPEATER_BACKOFF_BASE,
-    MAX_FAILURES_BEFORE_PATH_RESET,
-    MAX_RANDOM_DELAY,
+    CONF_REPEATER_NEIGHBORS_ENABLED,
+    CONF_REPEATER_PASSWORD,
     CONF_REPEATER_TELEMETRY_ENABLED,
-    CONF_SELF_TELEMETRY_ENABLED,
-    CONF_SELF_TELEMETRY_INTERVAL,
-    DEFAULT_SELF_TELEMETRY_INTERVAL,
-    CLI_CONSOLE_MAX_LINES,
-    CONF_SELF_DIAGNOSTICS_ENABLED,
-    CONF_SELF_DIAGNOSTICS_INTERVAL,
-    DEFAULT_SELF_DIAGNOSTICS_INTERVAL,
-    CONF_AUTO_CLEANUP_STALE_CONTACTS,
-    CONF_STALE_CONTACT_DAYS,
-    DEFAULT_STALE_CONTACT_DAYS,
-    CONF_DEVICE_DISABLED,
-    AUTO_DISABLE_HOURS,
-    RATE_LIMITER_CAPACITY,
-    RATE_LIMITER_REFILL_RATE_SECONDS,
+    CONF_REPEATER_UPDATE_INTERVAL,
+    DEFAULT_CLIENT_UPDATE_INTERVAL,
+    DEFAULT_REPEATER_UPDATE_INTERVAL,
+    DOMAIN,
+    MAX_RANDOM_DELAY,
+    MODE_FULL,
+    MODE_OFF,
+    NEIGHBOR_PUBKEY_PREFIX_LENGTH,
     RX_LOG_CACHE_MAX_SIZE,
     RX_LOG_CACHE_TTL_SECONDS,
-    NEIGHBOR_PUBKEY_PREFIX_LENGTH,
-    NEIGHBOR_STALE_THRESHOLD,
     SEEN_WINDOW_SECS,
-    CONF_REPEATER_NEIGHBORS_ENABLED,
-    CONF_AUTO_CLEANUP_STALE_NEIGHBORS,
-    CONF_STALE_NEIGHBOR_DAYS,
-    DEFAULT_STALE_NEIGHBOR_DAYS,
-    MODE_FULL,
-    MODE_DATA_ONLY,
-    MODE_OFF,
+    NodeType,
     get_contact_discovery_mode,
 )
-from .meshcore_api import MeshCoreAPI
+from .radio import RadioSession, RadioUnavailable
+from .traffic import (
+    LANE_DIRECT,
+    LANE_FLOOD,
+    NODE_CLIENT,
+    NODE_REPEATER,
+    OP_NEIGHBOURS,
+    OP_STATUS,
+    OP_TELEMETRY,
+    PATH_HEAL_ATTEMPTS,
+    POLICY_GOVERNED,
+    Lane,
+    MeshBudget,
+    TrafficPolicy,
+    auto_disable_applies,
+    backoff_delay,
+    classify_lane,
+    denial_counts_as_failure,
+    effective_poll_interval,
+    heals_path,
+    iso_timestamp,
+    poll_units,
+    request_cost,
+    resolve_policy,
+    should_login,
+    should_reset_path,
+)
+from .utils import find_device, warn_deprecated_internal
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -75,15 +85,35 @@ _LOGGER = logging.getLogger(__name__)
 # Normal message delivery is event-driven via MESSAGES_WAITING; this is a fallback.
 MSG_SAFETY_NET_INTERVAL: int = 60
 
+# Debounce for the governed node-schedule store.
+TRAFFIC_SAVE_DELAY: int = 30
+
+# Debounce for the discovered-contact and neighbour stores. A busy mesh
+# readvertises constantly, and an immediate save per advert rewrote the whole
+# set every time.
+STORE_SAVE_DELAY: int = 30
+
+# Contact-table resync backoff after a failed sync: doubles to the cap and is
+# reset by the first sync the node actually answers.
+CONTACT_SYNC_BACKOFF_MIN: int = 5
+CONTACT_SYNC_BACKOFF_MAX: int = 60
+
+# Key the lane credits are stored under, alongside the per-node schedules.
+TRAFFIC_BUDGET_KEY: str = "budget"
+
+# A deferred node is announced at most this often, per node and per lane.
+DEFER_LOG_INTERVAL: int = 600
+
+# Stale contact and neighbour sweeps run at most once a day.
+DAILY_CLEANUP_INTERVAL: int = 86400
+
 
 def _log_get_msg_error(action: str, payload: Any) -> None:
     """Log a ``get_msg()`` ERROR result at the appropriate level.
 
-    The ``no_event_received`` reason is a benign startup race: a flush or poll
-    fired before the radio link produced its first event, and the next cycle
-    recovers. It is logged at DEBUG to avoid ERROR-tier noise (e.g. on a
-    config-entry re-add). Every other failure is logged at ERROR. ``action``
-    is the gerund used in the message ("flushing" / "retrieving").
+    ``no_event_received`` is a benign startup race -- a flush or poll fired
+    before the link produced its first event, and the next cycle recovers --
+    so it stays at DEBUG. ``action`` is the gerund used in the message.
     """
     if isinstance(payload, dict) and payload.get("reason") == "no_event_received":
         _LOGGER.debug(
@@ -105,15 +135,10 @@ def _log_self_telemetry_error(payload: Any, already_reported: bool) -> None:
     """Log a failed self-telemetry result at the appropriate level.
 
     ``get_self_telemetry()`` sends the four-byte "self" form of
-    ``CMD_SEND_TELEMETRY_REQ`` (opcode plus three reserved bytes, no pub key).
-    Firmware answers it, but a non-firmware companion need not: an openHop
-    virtual companion up to and including 1.1.1 requires the 36-byte contact
-    form and rejects the short frame with ``ERR_CODE_ILLEGAL_ARG``.
-
-    That is a fixed property of the peer, not a fault, so it is reported once
-    at WARNING naming the cause and the remedy, then demoted to DEBUG. Every
-    other failure keeps ERROR on every occurrence. The caller clears its flag
-    on success, so a genuine later regression is reported afresh.
+    ``CMD_SEND_TELEMETRY_REQ``; an openHop virtual companion up to 1.1.1 wants
+    the 36-byte contact form and rejects it. That is a fixed property of the
+    peer, so it is named once at WARNING and then demoted to DEBUG; every
+    other failure keeps ERROR. The caller clears its flag on success.
     """
     code = payload.get("code_string") if isinstance(payload, dict) else None
     if code in _TELEMETRY_UNSUPPORTED_CODES:
@@ -140,7 +165,7 @@ class MeshCoreDataUpdateCoordinator(DataUpdateCoordinator):
         logger: logging.Logger,
         name: str,
         update_interval: timedelta,
-        api: MeshCoreAPI,
+        api: RadioSession,
         config_entry: ConfigEntry,
     ) -> None:
         """Initialize."""
@@ -149,43 +174,65 @@ class MeshCoreDataUpdateCoordinator(DataUpdateCoordinator):
             logger,
             name=name,
             update_interval=update_interval,
-        )     
+        )
         self.api = api
         self.config_entry = config_entry
-        self.data: Dict[str, Any] = {}
-        self._current_node_info = {}
-        self._contacts = {}  # Dict keyed by 12-char public_key prefix
-        self._discovered_contacts = {}  # Dict keyed by public_key
+        self.data: dict[str, Any] = {}
+        self._contacts = {}  # keyed by 12-char public_key prefix
+        self._discovered_contacts = {}  # keyed by public_key
         self._manual_mode_initialized = False
+        # Merged added+discovered view, rebuilt only after a contact changes.
+        self._merged_contacts: list[dict[str, Any]] | None = None
+        # Contact-table resync gate: when the next attempt is due and how long
+        # the current failure streak waits.
+        self._next_contact_sync: float = 0.0
+        self._contact_sync_backoff: int = CONTACT_SYNC_BACKOFF_MIN
 
-        # Storage for discovered contacts
         self._store = Store[dict[str, dict]](hass, 1, f"meshcore.{config_entry.entry_id}.discovered_contacts")
-        # Storage for neighbor data (persists SNR, seen_timestamps, etc. across restarts)
         self._neighbor_store = Store[dict[str, dict]](
             hass, 1, f"meshcore.{config_entry.entry_id}.neighbor_data"
         )
+        self._discovered_contacts_loaded = False
+        self._store_save_pending = False
+        self._neighbor_save_pending = False
         self._neighbor_data_loaded = False
-        # Get name and pubkey from config_entry.data (not options)
+        # Identity lives in entry data, not options
         self.name = config_entry.data.get(CONF_NAME)
         self.pubkey = config_entry.data.get(CONF_PUBKEY)
 
-        # Rolling transcript for the CLI console sensor: each entry is a dict of
-        # {timestamp, command, response, is_error}. Bounded so the sensor's
-        # attribute payload stays small regardless of how much the console is
-        # used. The sensor (when CONF_CLI_CONSOLE_ENABLED) registers itself here
-        # so record_cli_console() can push fresh state immediately.
+        # Every user setting this coordinator reads, options first. Refreshed
+        # in place by update_telemetry_settings when the entry changes.
+        self.settings = Settings.from_entry(config_entry)
+
+        # Rolling transcript for the CLI console sensor, bounded so the sensor's
+        # attribute payload stays small. The sensor registers itself here (when
+        # CONF_CLI_CONSOLE_ENABLED) so record_cli_console() can push state.
         self.cli_console_history: deque[dict[str, Any]] = deque(
             maxlen=CLI_CONSOLE_MAX_LINES
         )
         self.cli_console_sensor: Any = None
-        
-        # Set up device info that entities can reference
+
         self._firmware_version = None
+        # Observed repeater firmware, keyed by pubkey prefix. A version is a
+        # radio observation, not a setting: it lives here and in the device
+        # registry, and never in the config entry.
+        self._repeater_firmware: dict[str, str] = {}
         self._hardware_model = None
-        self._max_channels = 4  # Default to 4 channels, updated from DEVICE_INFO
-        self._channel_info = {}  # Dict keyed by channel_idx to store channel info
-        
-        # Create a central device_info dict that all entities can reference
+        self._max_channels = 4  # updated from DEVICE_INFO
+        self._channel_info = {}  # keyed by channel_idx
+
+        # Advert path tracking: route the last advert from each contact took,
+        # keyed by 12-char public_key prefix. Populated on ADVERTISEMENT pushes.
+        self._advert_paths: LRUCache = LRUCache(maxsize=ADVERT_PATH_CACHE_MAX_SIZE)
+        self._advert_path_pending: set[str] = set()
+        # ADVERT_PATH replies don't name the contact. The exchange lock keeps
+        # replies apart; this one lets lookups queued behind a failing one see
+        # the latch before they reach the device.
+        self._advert_path_lock = asyncio.Lock()
+        self._advert_path_failures = 0
+        self._advert_path_disabled = False
+
+        # Central device info every entity references
         self.device_info = {
             "identifiers": {(DOMAIN, config_entry.entry_id)},
             "name": f"MeshCore {self.name or 'Node'} ({self.pubkey[:6] if self.pubkey else ''})",
@@ -194,121 +241,112 @@ class MeshCoreDataUpdateCoordinator(DataUpdateCoordinator):
             "sw_version": "Unknown",
         }
 
-        # Single map to track all message timestamps (key -> timestamp)
-        # Keys can be channel indices (int) or public key prefixes (str)
-        self.message_timestamps = {}
+        # Tracked nodes: schedules, in-flight tasks and failure counters, all
+        # keyed by pubkey_prefix and kept separate for status and telemetry.
+        self._tracked_repeaters = self.settings.repeater_records
+        self._tracked_clients = self.settings.client_records
+        self._repeater_login_times = {}
+        self._next_repeater_update_times = {}
+        self._active_repeater_tasks = {}
+        self._repeater_consecutive_failures = {}
+        # Failed status polls since the node last answered or logged in. Unlike
+        # the counter above, an advert or a healed route does not reset it:
+        # neither proves that the node still knows our login.
+        self._polls_since_answer: dict[str, int] = {}
+        self._next_telemetry_update_times = {}
+        self._active_telemetry_tasks = {}
+        self._telemetry_consecutive_failures = {}
+        self._last_successful_request = {}
+        # When an advert last resumed an auto-disabled node. It restarts the
+        # inactivity clock without claiming that the node answered.
+        self._resumed_at: dict[str, float] = {}
+        self._auto_disabled_devices = set()
+        self._missing_contacts_logged: set[str] = set()
 
-        # Rate limiter for mesh requests
-        self._rate_limiter = TokenBucket(
-            capacity=RATE_LIMITER_CAPACITY,
-            refill_rate_seconds=RATE_LIMITER_REFILL_RATE_SECONDS
+        # Mesh traffic policy: the lane budget every mesh request crosses, the
+        # nodes currently waiting on a lane, and the governed-only store that
+        # lets schedules and credits survive a restart.
+        self._traffic_policy: TrafficPolicy = resolve_policy(config_entry)
+        if self._traffic_policy != POLICY_GOVERNED:
+            _LOGGER.warning(
+                "The Legacy traffic policy is deprecated and will be removed in a future "
+                "release. Select Governed in Global Settings > Mesh Traffic Policy."
+            )
+        self._rate_limiter = MeshBudget(self._traffic_policy)
+        self._deferred_nodes: dict[tuple[str, str], dict[str, Any]] = {}
+        self._last_defer_log: dict[tuple[str, str], float] = {}
+        self._path_reset_pending: set[str] = set()
+        # One Store object for the entry's life: a save queued on a replaced
+        # object would still fire after unload and could recreate the file
+        # after the entry's removal deleted it.
+        self._traffic_store_handle: Store[dict[str, Any]] | None = None
+        self._traffic_save_pending = False
+        self._traffic_switch_save: asyncio.Task | None = None
+        self._traffic_store: Store[dict[str, Any]] | None = (
+            self._governed_traffic_store(self._traffic_policy)
         )
 
-        # Repeater subscription tracking
-        self._tracked_repeaters = self.config_entry.data.get(CONF_REPEATER_SUBSCRIPTIONS, [])
-        self._repeater_stats = {}
-        self._repeater_login_times = {}
-        self._next_repeater_update_times = {}  # Track when each repeater should next be updated
-        self._active_repeater_tasks = {}  # Track active update tasks by pubkey_prefix
-        self._repeater_consecutive_failures = {}  # Track consecutive failed updates by pubkey_prefix
-        self._last_successful_request = {}  # Track last successful request timestamp by pubkey_prefix
-        self._auto_disabled_devices = set()  # Track devices auto-disabled due to inactivity (resets on restart)
-        
-        # Tracked clients tracking (no login needed, uses ACLs)
-        self._tracked_clients = self.config_entry.data.get(CONF_TRACKED_CLIENTS, [])
-        
-        
-        # Initialize tracking sets for entities
         self.tracked_contacts = set()
         self.tracked_diagnostic_binary_contacts = set()
+        # Discovered removals made before the contact table was read, whose
+        # entities wait for async_finish_deferred_teardowns.
+        self._deferred_discovered_teardowns: set[str] = set()
         self.channels_added = False
-        
-        # Track last update times for different data types
-        self._last_repeater_updates = {}  # Dictionary to track per-repeater updates
-        self._last_contact_refresh = 0  # Track when contacts were last refreshed
-        
-        # Self telemetry tracking
-        self._last_self_telemetry_update = 0
-        # Set once a self-telemetry failure has been reported, so a node that
-        # cannot answer the request is named once rather than on every cycle.
-        # Cleared on the next success.
-        self._self_telemetry_error_reported = False
-        self._self_telemetry_enabled = config_entry.data.get(CONF_SELF_TELEMETRY_ENABLED, False)
-        self._self_telemetry_interval = config_entry.data.get(CONF_SELF_TELEMETRY_INTERVAL, DEFAULT_SELF_TELEMETRY_INTERVAL)
-
-        # Self diagnostics tracking (local get_stats_core/radio/packets — no mesh traffic)
-        self._last_self_diagnostics_update = 0
-        self._self_diagnostics_enabled = config_entry.data.get(CONF_SELF_DIAGNOSTICS_ENABLED, False)
-        self._self_diagnostics_interval = config_entry.data.get(CONF_SELF_DIAGNOSTICS_INTERVAL, DEFAULT_SELF_DIAGNOSTICS_INTERVAL)
-
-        # Auto-cleanup of stale discovered contacts (daily)
-        self._auto_cleanup_stale_contacts = config_entry.data.get(
-            CONF_AUTO_CLEANUP_STALE_CONTACTS, False
-        )
-        self._stale_contact_days = config_entry.data.get(
-            CONF_STALE_CONTACT_DAYS, DEFAULT_STALE_CONTACT_DAYS
-        )
-        self._last_stale_cleanup: float = 0.0
-
-        # Telemetry tracking - separate from repeater/client specific logic
-        self._next_telemetry_update_times = {}  # Track when each node should have telemetry updated
-        self._active_telemetry_tasks = {}  # Track active telemetry tasks by pubkey_prefix
-        self._telemetry_consecutive_failures = {}  # Track consecutive failed telemetry updates by pubkey_prefix
-        
-        # Initialization tracking flags
-        self._device_info_initialized = False
-
-        # Telemetry sensor manager - will be initialized when sensors are set up
         self.telemetry_manager = None
-
-        # Track coordinator start time for auto-disable logic
+        self._device_info_initialized = False
         self._coordinator_start_time = time.time()
 
-        # Lock to serialize get_msg() calls between MESSAGES_WAITING
-        # auto-fetch and the coordinator's periodic poll
-        self._message_lock = asyncio.Lock()
+        self._last_self_telemetry_update = 0
+        # Set once a self-telemetry failure has been reported, so a node that
+        # cannot answer is named once rather than on every cycle; cleared on
+        # the next success.
+        self._self_telemetry_error_reported = False
+        self._self_telemetry_enabled = self.settings.self_telemetry_enabled
+        self._self_telemetry_interval = self.settings.self_telemetry_interval
 
-        # Conditional message polling: track last message activity so the
-        # safety-net poll only fires after MSG_SAFETY_NET_INTERVAL of silence.
+        # Local get_stats_core/radio/packets -- no mesh traffic
+        self._last_self_diagnostics_update = 0
+        self._self_diagnostics_enabled = self.settings.self_diagnostics_enabled
+        self._self_diagnostics_interval = self.settings.self_diagnostics_interval
+
+        # Daily auto-cleanup of stale discovered contacts and neighbours
+        self._auto_cleanup_stale_contacts = self.settings.auto_cleanup_stale_contacts
+        self._stale_contact_days = self.settings.stale_contact_days
+        self._last_stale_cleanup: float = 0.0
+        self._auto_cleanup_stale_neighbors = self.settings.auto_cleanup_stale_neighbors
+        self._stale_neighbor_days = self.settings.stale_neighbor_days
+        self._last_stale_neighbor_cleanup = 0.0
+
+        # Serializes get_msg() between the MESSAGES_WAITING flush and the poll
+        self._message_lock = asyncio.Lock()
         self._last_msg_activity: float = 0.0
         self._initial_drain_done: bool = False
 
-        # Repeater neighbor tracking
-        # Key: repeater pubkey_prefix, Value: dict of neighbor data keyed by neighbor pubkey
-        # Each neighbor entry: {pubkey, snr, secs_ago, last_updated, resolved_name}
-        self._repeater_neighbors: Dict[str, Dict[str, dict]] = {}
-        # Track which neighbor sensor entities have been created: set of "repeater_pubkey:neighbor_pubkey"
+        # {repeater prefix: {neighbour pubkey: {pubkey, snr, secs_ago,
+        # last_updated, resolved_name}}}, plus the "repeater:neighbour" keys
+        # whose sensor entities already exist.
+        self._repeater_neighbors: dict[str, dict[str, dict]] = {}
         self._created_neighbor_sensors: set = set()
 
-        # Auto-cleanup of stale neighbors (daily)
-        self._auto_cleanup_stale_neighbors = config_entry.data.get(
-            CONF_AUTO_CLEANUP_STALE_NEIGHBORS, False
-        )
-        self._stale_neighbor_days = config_entry.data.get(
-            CONF_STALE_NEIGHBOR_DAYS, DEFAULT_STALE_NEIGHBOR_DAYS
-        )
-        self._last_stale_neighbor_cleanup = 0.0
+        # CHANNEL_INFO listener handle; registered once, kept across reconnects
+        self._channel_info_unsub: Callable[[], None] | None = None
+        self._advert_path_unsub: Callable[[], None] | None = None
+        api.add_connect_hook(self._on_radio_connected)
 
-        # RX_LOG correlation cache: auto-evicts after TTL expires
-        # Key: correlation hash, Value: list of RX_LOG data (multiple receptions possible)
+        # RX_LOG correlation hash -> list of RX_LOG payloads, TTL-evicted. The
+        # send path reserves its key here so the incoming handler does not
+        # pop() a reception the outgoing delivery still needs.
         self._pending_rx_logs = TTLCache(
             maxsize=RX_LOG_CACHE_MAX_SIZE,
             ttl=RX_LOG_CACHE_TTL_SECONDS
         )
-
-        # Track correlation keys reserved for outgoing message delivery.
-        # When we send a channel message, the outgoing handler registers its key here
-        # so the incoming handler knows not to pop() it from _pending_rx_logs.
         self._outgoing_correlation_keys: TTLCache = TTLCache(maxsize=64, ttl=60)
 
         if not hasattr(self, "last_update_success_time"):
             self.last_update_success_time = self._current_time()
 
-        # Initialize reliability stats tracking
         self._reliability_stats = {}
-
-        # Dirty contacts tracking for performance optimization
-        # Set of pubkey prefixes that have been updated and need sensor refresh
+        # Pubkey prefixes whose sensors need a refresh
         self._dirty_contacts = set()
 
     def record_cli_console(
@@ -327,16 +365,15 @@ class MeshCoreDataUpdateCoordinator(DataUpdateCoordinator):
             "response": response,
             "is_error": bool(is_error),
         })
-        sensor = self.cli_console_sensor
-        if sensor is not None:
-            try:
-                sensor.async_write_ha_state()
-            except Exception as ex:  # pragma: no cover - defensive
-                _LOGGER.debug("Failed to update CLI console sensor: %s", ex)
+        self._refresh_cli_console()
 
     def clear_cli_console(self) -> None:
         """Empty the CLI console transcript and refresh the sensor."""
         self.cli_console_history.clear()
+        self._refresh_cli_console()
+
+    def _refresh_cli_console(self) -> None:
+        """Push the transcript to the console sensor, if one is registered."""
         sensor = self.cli_console_sensor
         if sensor is not None:
             try:
@@ -345,48 +382,43 @@ class MeshCoreDataUpdateCoordinator(DataUpdateCoordinator):
                 _LOGGER.debug("Failed to update CLI console sensor: %s", ex)
 
     def mark_contact_dirty(self, pubkey_prefix: str):
-        """Mark a contact as needing update (for performance optimization).
-
-        Accepts either full public key or 12-char prefix, normalizes to 12-char prefix.
-        """
+        """Flag a contact's sensors for refresh; takes a full key or a prefix."""
+        self.invalidate_contacts()
         if pubkey_prefix:
-            normalized = pubkey_prefix[:12]
-            self._dirty_contacts.add(normalized)
+            self._dirty_contacts.add(pubkey_prefix[:12])
+
+    def invalidate_contacts(self) -> None:
+        """Drop the merged contact list so the next read rebuilds it."""
+        self._merged_contacts = None
 
     def is_contact_dirty(self, pubkey_prefix: str) -> bool:
-        """Check if a contact needs update.
-
-        Accepts either full public key or 12-char prefix, normalizes to 12-char prefix.
-        """
-        if not pubkey_prefix:
-            return False
-        normalized = pubkey_prefix[:12]
-        return normalized in self._dirty_contacts
+        """Whether a contact's sensors still need a refresh."""
+        return bool(pubkey_prefix) and pubkey_prefix[:12] in self._dirty_contacts
 
     def clear_contact_dirty(self, pubkey_prefix: str):
-        """Clear dirty flag after updating contact sensor.
-
-        Accepts either full public key or 12-char prefix, normalizes to 12-char prefix.
-        """
+        """Clear the refresh flag once a contact's sensors are up to date."""
         if pubkey_prefix:
-            normalized = pubkey_prefix[:12]
-            self._dirty_contacts.discard(normalized)
+            self._dirty_contacts.discard(pubkey_prefix[:12])
 
     def get_all_contacts(self) -> list:
-        """Get deduplicated list of all contacts (added + discovered).
+        """Merge added and discovered contacts, keeping the latest lastmod.
 
-        For each public_key, uses the contact with the latest lastmod.
-        Marks as added_to_node=True if contact exists in added list.
+        Each entry gains ``pubkey_prefix`` and ``added_to_node``. The merge is
+        cached until a contact changes: three selects, several sensors and the
+        services layer all read it, and each read used to copy every contact.
         """
-        contacts_dict = {}
+        if self._merged_contacts is None:
+            self._merged_contacts = self._merge_contacts()
+        return self._merged_contacts
 
-        # Build set of public keys that are in added contacts
-        added_pubkeys = set(c.get("public_key") for c in self._contacts.values() if c.get("public_key"))
+    def _merge_contacts(self) -> list[dict[str, Any]]:
+        """Build the merged added+discovered contact list."""
+        contacts_dict: dict[str, dict] = {}
+        added_pubkeys = {
+            c.get("public_key") for c in self._contacts.values() if c.get("public_key")
+        }
 
-        # Process all contacts (discovered + added)
-        all_contacts = list(self._discovered_contacts.values()) + list(self._contacts.values())
-
-        for contact in all_contacts:
+        for contact in list(self._discovered_contacts.values()) + list(self._contacts.values()):
             public_key = contact.get("public_key")
             if not public_key:
                 continue
@@ -395,38 +427,220 @@ class MeshCoreDataUpdateCoordinator(DataUpdateCoordinator):
             contact_copy["pubkey_prefix"] = public_key[:12]
             contact_copy["added_to_node"] = public_key in added_pubkeys
 
-            # If we already have this contact, keep the one with latest lastmod
-            if public_key in contacts_dict:
-                existing = contacts_dict[public_key]
-                existing_lastmod = existing.get("lastmod", 0)
-                new_lastmod = contact_copy.get("lastmod", 0)
-
-                if new_lastmod > existing_lastmod:
-                    contacts_dict[public_key] = contact_copy
-            else:
+            existing = contacts_dict.get(public_key)
+            if existing is None or contact_copy.get("lastmod", 0) > existing.get("lastmod", 0):
                 contacts_dict[public_key] = contact_copy
 
         return list(contacts_dict.values())
 
-    def _remove_discovered_contact_entities(self, public_key: str) -> bool:
-        """Remove the per-contact entities for one discovered (un-added) contact.
+    def _contact_table_known(self) -> bool:
+        """Whether the node has answered a contact-table fetch at least once.
 
-        Removes the contact-diagnostic ``binary_sensor`` and, unless the node
-        has a repeater/client tracking subscription (whose telemetry/GPS
-        entities recreate dynamically), its telemetry and GPS-tracker entities.
-        Allowlists by unique_id SHAPE (``<entry_id>_<prefix>_*`` ending in
-        ``_telemetry`` / ``_gps_tracker``) so a bare substring match cannot hit
-        a repeater-neighbor sensor (which embeds another node's pubkey) or a
-        subscription-backed entity. Returns True if a contact binary_sensor was
-        removed.
-
-        This mirrors the data-only demote teardown in
-        ``services.async_execute_command_service`` (keep the two in sync); the
-        mode reconciler reuses it to bring the existing discovered population
-        into the configured mode.
+        The session stamps every answer, an empty table included, so a node
+        with no added contacts still counts as read.
         """
-        # Imported in-function to avoid a module-level import cycle
-        # (services -> binary_sensor -> ... ; coordinator stays a leaf).
+        stamp = getattr(self.api, "contacts_reported_at", 0)
+        return isinstance(stamp, (int, float)) and stamp > 0
+
+    def is_added_contact(self, public_key: str) -> bool:
+        """Whether a contact is on the node, by the node's own contact table.
+
+        A discovered record's ``added_to_node`` flag cannot answer this: adding
+        a contact through Home Assistant sets the flag on the same dict the
+        discovered list holds, and removing the contact never clears it. Added
+        and discovered contacts share one ``<entry_id>_contact_<prefix12>``
+        sensor, so a discovered-contact teardown must ask here first.
+        """
+        if not public_key:
+            return False
+        if any(c.get("public_key") == public_key for c in self._contacts.values()):
+            return True
+        return public_key in (getattr(self.api, "contacts", None) or {})
+
+    def may_remove_discovered_entities(self, public_key: str) -> bool:
+        """Whether dropping a discovered record may also take its entities.
+
+        Until the node's contact table has been read, no contact can be shown
+        not to be added, so every discovered-contact removal drops the record
+        and keeps the entities, and calls ``defer_discovered_teardown``.
+        """
+        return self._contact_table_known() and not self.is_added_contact(public_key)
+
+    def forget_contact_sensor(self, pubkey_prefix: str) -> None:
+        """Stop tracking the contact sensor of a prefix whose entity was removed.
+
+        Sensor creation skips a key still tracked, so without this a node
+        heard again after its sensor was swept gets no sensor until a reload.
+        """
+        prefix = pubkey_prefix.lower()
+        for public_key in [
+            key for key in self.tracked_diagnostic_binary_contacts
+            if key[:12].lower() == prefix
+        ]:
+            self.tracked_diagnostic_binary_contacts.discard(public_key)
+
+    def defer_discovered_teardown(self, public_key: str) -> None:
+        """Remember a removal whose entities were kept only for lack of the table.
+
+        ``async_finish_deferred_teardowns`` decides each one once the node's
+        contact table has been read. A key kept because the contact is added
+        is not deferred: its entities are the added contact's.
+        """
+        if public_key and not self._contact_table_known():
+            self._deferred_discovered_teardowns.add(public_key)
+
+    def async_finish_deferred_teardowns(self) -> None:
+        """Tear down deferred removals now that the contact table is known.
+
+        A key that turned out to be added, or whose node was heard again and
+        is back in the discovered list, keeps its entities. Every other one
+        gets the full discovered-contact teardown: contact sensor, tracking,
+        and telemetry/GPS entities unless a subscription owns them. Runs
+        whatever the automatic-cleanup option says.
+        """
+        if not self._deferred_discovered_teardowns or not self._contact_table_known():
+            return
+        deferred, self._deferred_discovered_teardowns = (
+            self._deferred_discovered_teardowns, set()
+        )
+        for public_key in deferred:
+            if public_key in self._discovered_contacts or self.is_added_contact(public_key):
+                continue
+            self._remove_discovered_contact_entities(public_key)
+
+    def _remove_contact_entity(self, entity_registry, pubkey_prefix: str) -> str | None:
+        """Remove one contact's diagnostic binary_sensor; return its entity id.
+
+        Contact unique_ids have been scoped by entry_id since PR #236, and
+        __init__.py:_migrate_unique_ids_scope_contact_diagnostics guarantees
+        every existing entity uses that format. In data-only/off modes there is
+        no entity to find and this is a harmless no-op that also clears any
+        entity orphaned by an earlier mode switch.
+        """
+        entity_id = entity_registry.async_get_entity_id(
+            "binary_sensor", DOMAIN, f"{self.config_entry.entry_id}_contact_{pubkey_prefix}"
+        )
+        if not entity_id:
+            return None
+        entity_registry.async_remove(entity_id)
+        return entity_id
+
+    def _publish_contacts(self) -> None:
+        """Broadcast the merged contact list after it has changed.
+
+        Deliberately not ``async_set_updated_data``: that cancels and
+        reschedules the refresh timer, so on a busy mesh the adverts alone kept
+        pushing the coordinator tick out. Listeners still see a new ``data``
+        mapping, which is what CoordinatorEntity consumers read.
+        """
+        self.invalidate_contacts()
+        updated_data = dict(self.data) if self.data else {}
+        updated_data["contacts"] = self.get_all_contacts()
+        self.data = updated_data
+        self.async_update_listeners()
+
+    async def _sync_contacts(self, current_time: float) -> None:
+        """Resync the contact table, backing off while the node stays silent.
+
+        ``ensure_contacts`` reports that it issued a fetch, not that one
+        landed, so a degraded link used to re-request the whole table on every
+        tick. Success is the node actually reporting a contact table.
+        """
+        if current_time < self._next_contact_sync:
+            return
+
+        reported_before = self.api.contacts_reported_at
+        try:
+            issued = await self.api.ensure_contacts(follow=True)
+        except Exception as ex:
+            self.logger.error(f"Error syncing contacts: {ex}")
+            self._defer_contact_sync(current_time)
+            return
+
+        if issued and self.api.contacts_reported_at == reported_before:
+            self._defer_contact_sync(current_time)
+            return
+
+        self._contact_sync_backoff = CONTACT_SYNC_BACKOFF_MIN
+        self._next_contact_sync = 0.0
+        if not issued:
+            return
+
+        self.logger.info("Contacts synced from node")
+        for contact in self.api.contacts.values():
+            public_key = contact.get("public_key", "")
+            previous = self._contacts.get(public_key[:12], {})
+            if contact.get("lastmod", 0) > previous.get("lastmod", 0):
+                self.rearm_heard_node(public_key)
+            if public_key and contact != previous:
+                self.mark_contact_dirty(public_key)
+        self._contacts = {
+            contact["public_key"][:12]: dict(contact)
+            for contact in self.api.contacts.values()
+            if contact.get("public_key")
+        }
+        self.invalidate_contacts()
+
+    def _defer_contact_sync(self, current_time: float) -> None:
+        """Hold the next contact resync off, doubling the wait to the cap."""
+        self._next_contact_sync = current_time + self._contact_sync_backoff
+        self.logger.debug(
+            "Contact sync did not complete; next attempt in %ss",
+            self._contact_sync_backoff,
+        )
+        self._contact_sync_backoff = min(
+            self._contact_sync_backoff * 2, CONTACT_SYNC_BACKOFF_MAX
+        )
+
+    def _save_discovered_contacts(self) -> None:
+        """Queue a debounced write of the discovered set.
+
+        The dict is copied when the write actually runs, so an insertion made
+        while the write is queued is either included or saved by the next one,
+        never lost to a half-written live dict.
+        """
+        self._store_save_pending = True
+        self._store.async_delay_save(
+            lambda: dict(self._discovered_contacts), STORE_SAVE_DELAY
+        )
+
+    async def async_load_discovered_contacts(self) -> None:
+        """Load the discovered-contact FIFO once, merging under live adverts.
+
+        Runs at setup before any subscriber exists. Stored contacts keep their
+        insertion order and go first, so an advert that arrived before the load
+        finished stays at the back of the FIFO instead of being clobbered.
+        """
+        if self._discovered_contacts_loaded:
+            return
+        self._discovered_contacts_loaded = True
+        try:
+            stored = await self._store.async_load()
+        except Exception as ex:
+            _LOGGER.error("Error loading discovered contacts: %s", ex)
+            return
+        if not stored:
+            return
+        live = self._discovered_contacts
+        merged = {key: value for key, value in stored.items() if key not in live}
+        merged.update(live)
+        self._discovered_contacts = merged
+        self.invalidate_contacts()
+        _LOGGER.info("Loaded %d discovered contacts from storage", len(stored))
+
+    def _remove_discovered_contact_entities(self, public_key: str) -> bool:
+        """Remove one discovered contact's entities; True if it had a sensor.
+
+        Unless the node has a tracking subscription (whose telemetry/GPS
+        entities recreate dynamically), its telemetry and GPS-tracker entities
+        go too. The allowlist matches unique_id SHAPE (``<entry_id>_<prefix>_*``
+        ending in ``_telemetry`` / ``_gps_tracker``) so a bare substring match
+        cannot hit a repeater-neighbor sensor or a subscription-backed entity.
+
+        Mirrors the data-only demote teardown in
+        ``services.async_execute_command_service``; keep the two in sync.
+        """
+        # In-function import: services -> binary_sensor -> ... would cycle.
         from .services import _node_has_tracked_subscription
 
         prefix = public_key[:12]
@@ -436,14 +650,7 @@ class MeshCoreDataUpdateCoordinator(DataUpdateCoordinator):
         if tracked is not None:
             tracked.discard(public_key)
 
-        removed = False
-        unique_id = f"{self.config_entry.entry_id}_contact_{prefix}"
-        entity_id = entity_registry.async_get_entity_id(
-            "binary_sensor", DOMAIN, unique_id
-        )
-        if entity_id:
-            entity_registry.async_remove(entity_id)
-            removed = True
+        removed = self._remove_contact_entity(entity_registry, prefix) is not None
 
         if not _node_has_tracked_subscription(self, prefix):
             uid_prefix = f"{self.config_entry.entry_id}_{prefix}_"
@@ -461,9 +668,8 @@ class MeshCoreDataUpdateCoordinator(DataUpdateCoordinator):
             for stale_entity_id in to_remove:
                 entity_registry.async_remove(stale_entity_id)
 
-            # In-memory dedup maps: without these discards the managers keep
-            # updating deregistered entities and a same-session re-add will not
-            # recreate the sensors.
+            # Without these the managers keep updating deregistered entities
+            # and a same-session re-add will not recreate the sensors.
             tm = getattr(self, "telemetry_manager", None)
             if tm is not None:
                 for key in [k for k in tm.discovered_sensors if k.startswith(prefix)]:
@@ -480,37 +686,22 @@ class MeshCoreDataUpdateCoordinator(DataUpdateCoordinator):
     async def async_reconcile_discovered_for_mode(self) -> None:
         """Enforce the configured contact discovery mode on EXISTING contacts.
 
-        ``contact_discovery_mode`` is otherwise a creation-time gate: switching
-        modes governs new contacts but leaves the existing discovered
-        population as-is. This pass reconciles what already exists so each mode
-        is the source of truth on every setup (start / reload — and because a
-        mode change reloads the entry, on every mode switch too):
+        ``contact_discovery_mode`` is otherwise a creation-time gate, so this
+        pass runs on every setup (a mode change reloads the entry):
 
-        - ``full``      -- ensure every discovered contact has a per-contact
-                           entity (idempotent safety net; the platform setup
-                           create-pass and the NEW_CONTACT event path already
-                           cover the common cases).
-        - ``data_only`` -- remove the per-contact entities for discovered
-                           contacts; keep the discovered data (summary sensor /
-                           dropdown / get_discovered_contact).
-        - ``off``       -- remove the per-contact entities AND clear + persist
-                           the discovered set so it does not repopulate on the
-                           next store-load. The advert handler is gated
-                           separately (NEW_CONTACT off early-return).
+        - ``full``      -- create a per-contact entity for any discovered
+                           contact still missing one (idempotent safety net).
+        - ``data_only`` -- remove those entities, keep the discovered data.
+        - ``off``       -- remove them AND clear + persist the discovered set
+                           so the next store-load does not repopulate it.
 
         Added/curated contacts are never touched: membership is tested against
-        the added set (the same source create_contact_sensor uses), unioned
-        with the SDK's authoritative contact list as a safety net so a
-        transient-empty ``_contacts`` cannot misclassify an added contact as
-        discovered. Entirely HA-side -- the companion is in manual mode and
-        never stored discovered contacts. Runs in the coordinator at
-        post-reload setup with the correct (new) coordinator reference, so it
-        does not reintroduce the pre-reload race.
+        the added set unioned with the SDK's contact list, so a
+        transient-empty ``_contacts`` cannot misclassify one as discovered.
         """
-        # Reconciliation needs a trustworthy contact picture; skip when the
-        # device is not connected and reconcile on the next connected setup.
-        mesh_core = getattr(self.api, "mesh_core", None)
-        if not getattr(self.api, "connected", False) or mesh_core is None:
+        # A trustworthy contact picture needs a live link; reconcile on the
+        # next connected setup instead.
+        if not getattr(self.api, "connected", False):
             _LOGGER.debug(
                 "Contact-mode reconcile skipped: device not connected"
             )
@@ -518,7 +709,7 @@ class MeshCoreDataUpdateCoordinator(DataUpdateCoordinator):
 
         mode = get_contact_discovery_mode(self.config_entry)
 
-        sdk_contacts = getattr(mesh_core, "contacts", None) or {}
+        sdk_contacts = self.api.contacts
         added_pubkeys = {
             c.get("public_key")
             for c in list(self._contacts.values()) + list(sdk_contacts.values())
@@ -526,9 +717,7 @@ class MeshCoreDataUpdateCoordinator(DataUpdateCoordinator):
         }
 
         if mode == MODE_FULL:
-            # Create an entity for any discovered contact still lacking one.
             # create_contact_sensor dedups via tracked_diagnostic_binary_contacts
-            # so already-created contacts are skipped (no double-create).
             add_entities = getattr(self, "binary_sensor_async_add_entities", None)
             if add_entities is None:
                 return
@@ -560,7 +749,7 @@ class MeshCoreDataUpdateCoordinator(DataUpdateCoordinator):
                 )
             return
 
-        # data_only / off: remove per-contact entities for discovered contacts.
+        # data_only / off: discovered contacts lose their per-contact entities
         removed = 0
         for public_key in list(self._discovered_contacts.keys()):
             if public_key in added_pubkeys:
@@ -569,21 +758,11 @@ class MeshCoreDataUpdateCoordinator(DataUpdateCoordinator):
                 removed += 1
 
         if mode == MODE_OFF:
-            # Disabled: do not keep/track discovered contacts. Clear and persist
-            # the empty set so the next store-load does not repopulate it.
             self._discovered_contacts.clear()
-            try:
-                await self._store.async_save(self._discovered_contacts)
-            except Exception as ex:  # noqa: BLE001
-                _LOGGER.error(
-                    "Contact-mode reconcile (off): error saving cleared set: %s",
-                    ex,
-                )
+            self._save_discovered_contacts()
 
         if removed or mode == MODE_OFF:
-            updated_data = dict(self.data) if self.data else {}
-            updated_data["contacts"] = self.get_all_contacts()
-            self.async_set_updated_data(updated_data)
+            self._publish_contacts()
             _LOGGER.info(
                 "Contact-mode reconcile (%s): removed %d discovered contact "
                 "entities",
@@ -599,92 +778,70 @@ class MeshCoreDataUpdateCoordinator(DataUpdateCoordinator):
         if len(self._discovered_contacts) <= max_contacts:
             return False
 
-        from homeassistant.helpers import entity_registry as er
-
         evict_count = len(self._discovered_contacts) - max_contacts
         keys_to_evict = list(self._discovered_contacts.keys())[:evict_count]
 
         entity_registry = er.async_get(self.hass)
 
-        # Removal runs unconditionally. In data-only/off modes discovered
-        # contacts have no per-contact entity, so async_get_entity_id below
-        # returns None and the removal is a harmless no-op; the dict trim still
-        # bounds the discovered set by max_contacts. Running it in every mode
-        # also clears any entity orphaned by a prior mode switch.
         for public_key in keys_to_evict:
-            pubkey_prefix = public_key[:12]
             del self._discovered_contacts[public_key]
+            if not self.may_remove_discovered_entities(public_key):
+                # may belong to an added contact: keep the sensor
+                self.defer_discovered_teardown(public_key)
+                continue
             self.tracked_diagnostic_binary_contacts.discard(public_key)
-
-            # Post-PR-#236 contact unique_ids are scoped by entry_id; the
-            # migration at __init__.py:_migrate_unique_ids_scope_contact_diagnostics
-            # guarantees every existing entity uses this format.
-            unique_id = f"{self.config_entry.entry_id}_contact_{pubkey_prefix}"
-            entity_id = entity_registry.async_get_entity_id(
-                "binary_sensor", DOMAIN, unique_id
-            )
+            entity_id = self._remove_contact_entity(entity_registry, public_key[:12])
             if entity_id:
                 _LOGGER.info(f"Evicting binary sensor entity: {entity_id}")
-                entity_registry.async_remove(entity_id)
 
         _LOGGER.info(f"Evicted {evict_count} oldest discovered contacts (limit: {max_contacts})")
 
-        try:
-            await self._store.async_save(self._discovered_contacts)
-        except Exception as ex:
-            _LOGGER.error(f"Error saving discovered contacts after eviction: {ex}")
-
-        updated_data = dict(self.data) if self.data else {}
-        updated_data["contacts"] = self.get_all_contacts()
-        self.async_set_updated_data(updated_data)
-
+        self._save_discovered_contacts()
+        self._publish_contacts()
         return True
 
     async def _cleanup_stale_discovered_contacts(self, days_threshold: int) -> int:
         """Remove discovered contacts whose lastmod exceeds the age threshold.
 
-        Uses lastmod (companion device's local clock, synced by HA) instead of
-        last_advert (which may contain timestamps from advertising nodes with
-        incorrect clocks).
+        Ages on lastmod (the companion's own clock) rather than last_advert,
+        which can carry an advertising node's wrong clock. Contacts on the
+        node are always preserved, judged by ``is_added_contact`` (the stored
+        ``added_to_node`` flag is not used: removing a contact never clears
+        it). Removals are batched so a large sweep cannot flood the event bus
+        and block the main thread.
 
-        Contacts with added_to_node=True are always preserved.
-
-        Removals are batched to avoid flooding the event bus with state_changed
-        events, which can overwhelm WebSocket clients and block the main thread.
-
-        Returns the number of contacts removed.
-
-        Note: this function ALWAYS runs the Phase 4 orphan sweep, even when
-        the dict is empty or no stale contacts are found. Orphans live in the
-        entity registry, not the dict — early-returning on empty-stale would
-        skip the sweep on every typical call once the dict is stable.
+        Until the node's contact table has been read, the whole run is
+        skipped: an added contact cannot yet be told from a discovered one,
+        and the orphan sweep would remove added contacts' sensors. This
+        covers every caller (the daily run, the clear service, companion
+        integrations). Otherwise it never early-returns: the orphan sweep
+        lives in the entity registry, not the dict, so it must run even when
+        nothing is stale.
         """
+        if not self._contact_table_known():
+            _LOGGER.info(
+                "Stale contact cleanup skipped: the node's contact list has "
+                "not been read yet"
+            )
+            return 0
+
         now = time.time()
         threshold_seconds = days_threshold * 86400
         entity_registry = er.async_get(self.hass)
         skipped_node_contacts = 0
         batch_size = 10
 
-        # Phase 1: Collect stale contacts (no side effects).
         stale_keys: list[str] = []
         for public_key, contact in self._discovered_contacts.items():
-            if contact.get("added_to_node", False):
+            if self.is_added_contact(public_key):
                 skipped_node_contacts += 1
                 continue
             lastmod = contact.get("lastmod", 0)
             if not lastmod or (now - lastmod) > threshold_seconds:
                 stale_keys.append(public_key)
 
-        # Phase 2: Remove in batches, yielding the event loop between each
-        # batch so WebSocket clients can drain their message queues. No-op
-        # when stale_keys is empty; Phase 4 still runs.
+        # Yields the event loop between batches so WebSocket clients can drain
         removed_count = 0
-
-        # Removal runs unconditionally. In data-only/off modes discovered
-        # contacts have no per-contact entity, so the registry lookup returns
-        # None and removal is a no-op; the dict trim still removes stale
-        # contacts. Running it in every mode also clears any entity orphaned by
-        # a prior mode switch.
         for i, public_key in enumerate(stale_keys):
             contact = self._discovered_contacts.get(public_key)
             if contact is None:
@@ -696,16 +853,7 @@ class MeshCoreDataUpdateCoordinator(DataUpdateCoordinator):
 
             del self._discovered_contacts[public_key]
             self.tracked_diagnostic_binary_contacts.discard(public_key)
-
-            # Post-PR-#236 contact unique_ids are scoped by entry_id; the
-            # migration at __init__.py:_migrate_unique_ids_scope_contact_diagnostics
-            # guarantees every existing entity uses this format.
-            unique_id = f"{self.config_entry.entry_id}_contact_{pubkey_prefix}"
-            entity_id = entity_registry.async_get_entity_id(
-                "binary_sensor", DOMAIN, unique_id
-            )
-            if entity_id:
-                entity_registry.async_remove(entity_id)
+            self._remove_contact_entity(entity_registry, pubkey_prefix)
 
             removed_count += 1
             _LOGGER.debug(
@@ -713,30 +861,16 @@ class MeshCoreDataUpdateCoordinator(DataUpdateCoordinator):
                 contact_name, pubkey_prefix, (now - lastmod) / 86400 if lastmod else 0,
             )
 
-            # Yield the event loop every batch_size removals
             if (i + 1) % batch_size == 0:
                 await asyncio.sleep(0)
 
-        # Phase 3: Save and refresh once after all removals
         if removed_count > 0:
-            try:
-                await self._store.async_save(self._discovered_contacts)
-            except Exception as ex:
-                _LOGGER.error("Error saving discovered contacts: %s", ex)
+            self._save_discovered_contacts()
+            self._publish_contacts()
 
-            updated_data = dict(self.data) if self.data else {}
-            updated_data["contacts"] = self.get_all_contacts()
-            self.async_set_updated_data(updated_data)
-
-        # Phase 4: Sweep pre-existing orphaned contact entities.
-        #
-        # Catches entities that were "removed" by buggy cleanup calls between
-        # PR #236's migration (2026-05-10) and the lookup-format fix in this
-        # change set — the dict deletion ran but the entity-lookup format was
-        # wrong, so the entity stayed in the registry. Walks entities tied to
-        # this config entry whose unique_id matches
-        # "<entry_id>_contact_<hex12>" and removes any whose pubkey is not in
-        # the current contact set (added + discovered).
+        # Sweep contact entities left orphaned by cleanup calls made between
+        # PR #236's migration and its lookup-format fix: the dict deletion ran
+        # but the entity stayed in the registry.
         #
         # The 12-hex suffix check is load-bearing: the contact-selector entity
         # has unique_id "<entry_id>_contact_select" which would otherwise match
@@ -761,8 +895,8 @@ class MeshCoreDataUpdateCoordinator(DataUpdateCoordinator):
             if suffix in live_pubkey_prefixes:
                 continue
             entity_registry.async_remove(entity.entity_id)
+            self.forget_contact_sensor(suffix)
             orphan_count += 1
-            # Yield the event loop every batch_size removals (consistent with Phase 2).
             if orphan_count % batch_size == 0:
                 await asyncio.sleep(0)
 
@@ -774,60 +908,267 @@ class MeshCoreDataUpdateCoordinator(DataUpdateCoordinator):
         )
         return removed_count
 
-    def get_contact_by_prefix(self, prefix: str) -> Dict[str, Any]:
-        """Get a contact by its public key prefix.
-
-        Searches all contacts (both added and discovered).
-        Returns the contact dict if found, otherwise returns an empty dict.
-        """
+    def get_contact_by_prefix(self, prefix: str) -> dict[str, Any]:
+        """Return the added or discovered contact matching a prefix, else {}."""
         if not prefix:
             return {}
-
-        all_contacts = self.get_all_contacts()
-
-        for contact in all_contacts:
-            pubkey = contact.get("public_key", "")
-            if pubkey.startswith(prefix):
+        for contact in self.get_all_contacts():
+            if contact.get("public_key", "").startswith(prefix):
                 return contact
-
         return {}
 
     def _increment_success(self, pubkey_prefix: str) -> None:
-        """Increment success counter for a node."""
+        """Count a successful request and stamp the node's last success."""
         stats_key = f"{pubkey_prefix}_request_successes"
         self._reliability_stats[stats_key] = self._reliability_stats.get(stats_key, 0) + 1
-        # Track last successful request time
         self._last_successful_request[pubkey_prefix] = time.time()
-        
+
     def _increment_failure(self, pubkey_prefix: str) -> None:
-        """Increment failure counter for a node."""
+        """Count a failed request against a node's reliability stats."""
         stats_key = f"{pubkey_prefix}_request_failures"
         self._reliability_stats[stats_key] = self._reliability_stats.get(stats_key, 0) + 1
-    
+
+
+    def _effective_update_interval(self, configured: int) -> int:
+        """Return ``configured`` clamped up to the governed minimum poll interval."""
+        units = poll_units(
+            self._tracked_repeaters or (),
+            self._tracked_clients or (),
+            self._auto_disabled_devices,
+        )
+        return effective_poll_interval(self._traffic_policy, configured, units)
+
     def get_device_update_interval(self, pubkey_prefix: str) -> int:
-        """Get the configured update interval for a device by its pubkey prefix."""
-        # Check repeaters - use startswith to handle varying prefix lengths
-        for repeater_config in self._tracked_repeaters:
-            config_prefix = repeater_config.get("pubkey_prefix", "")
-            if config_prefix and (pubkey_prefix.startswith(config_prefix) or config_prefix.startswith(pubkey_prefix)):
-                return repeater_config.get(CONF_REPEATER_UPDATE_INTERVAL, DEFAULT_REPEATER_UPDATE_INTERVAL)
-        
-        # Check clients - use startswith to handle varying prefix lengths
-        for client_config in self._tracked_clients:
-            config_prefix = client_config.get("pubkey_prefix", "")
-            if config_prefix and (pubkey_prefix.startswith(config_prefix) or config_prefix.startswith(pubkey_prefix)):
-                return client_config.get(CONF_CLIENT_UPDATE_INTERVAL, DEFAULT_CLIENT_UPDATE_INTERVAL)
-        
-        # Default fallback - use a reasonable timeout
-        return DEFAULT_CLIENT_UPDATE_INTERVAL
+        """Return a tracked node's update interval, repeater configs first.
+
+        Prefixes are compared both ways round because configs and events do not
+        always carry the same prefix length.
+        """
+        for configs, key, default in (
+            (self._tracked_repeaters, CONF_REPEATER_UPDATE_INTERVAL,
+             DEFAULT_REPEATER_UPDATE_INTERVAL),
+            (self._tracked_clients, CONF_CLIENT_UPDATE_INTERVAL,
+             DEFAULT_CLIENT_UPDATE_INTERVAL),
+        ):
+            for node_config in configs:
+                config_prefix = node_config.get("pubkey_prefix", "")
+                if config_prefix and (
+                    pubkey_prefix.startswith(config_prefix)
+                    or config_prefix.startswith(pubkey_prefix)
+                ):
+                    return self._effective_update_interval(node_config.get(key, default))
+        return self._effective_update_interval(DEFAULT_CLIENT_UPDATE_INTERVAL)
     
+    @property
+    def traffic_policy(self) -> TrafficPolicy:
+        """Return the traffic policy this entry runs under."""
+        return self._traffic_policy
+
+    def check_interactive_budget(self, lane: Lane, contact: Any = None) -> float:
+        """Charge a user-driven mesh send; seconds to wait when it is refused.
+
+        Frozen under legacy, where service calls have never touched the budget.
+        """
+        if self._traffic_policy != POLICY_GOVERNED:
+            return 0.0
+        cost = request_cost(lane, contact)
+        if self._rate_limiter.try_consume(lane, cost):
+            return 0.0
+        return self._rate_limiter.next_eligible(lane, cost)
+
+    def require_mesh_budget(self, lane: Lane, contact: Any = None) -> None:
+        """Charge an interactive mesh send, refusing the call when credit is short."""
+        wait = self.check_interactive_budget(lane, contact)
+        if not wait:
+            return
+        seconds = max(1, int(wait))
+        raise HomeAssistantError(
+            f"Mesh traffic {lane} lane is empty; try again in {seconds} seconds",
+            translation_domain=DOMAIN,
+            translation_key="traffic_deferred",
+            translation_placeholders={"lane": lane, "seconds": str(seconds)},
+        )
+
+    def deferred_nodes(self) -> list[dict[str, Any]]:
+        """Return the nodes whose next poll is still waiting on a lane."""
+        now = self._current_time()
+        return [
+            {"name": entry["name"], "lane": entry["lane"], "until": iso_timestamp(entry["until"])}
+            for entry in self._deferred_nodes.values()
+            if entry["until"] > now
+        ]
+
+    def traffic_attributes(self) -> dict[str, Any] | None:
+        """Return the lane rates and deferrals for the rate-limiter sensor."""
+        attributes = self._rate_limiter.attributes()
+        if attributes is None:
+            return None
+        attributes["deferred_nodes"] = self.deferred_nodes()
+        return attributes
+
+    def _path_reset_disabled(self, node_config: dict) -> bool:
+        """Whether this node's path-reset toggle is switched off."""
+        return bool(
+            node_config.get(
+                CONF_REPEATER_DISABLE_PATH_RESET,
+                node_config.get(CONF_CLIENT_DISABLE_PATH_RESET, False),
+            )
+        )
+
+    def _traffic_snapshot(self) -> dict[str, Any]:
+        """Per-node schedule state and lane credits worth carrying across a restart."""
+        prefixes = (
+            set(self._next_repeater_update_times)
+            | set(self._next_telemetry_update_times)
+            | set(self._auto_disabled_devices)
+        )
+        snapshot: dict[str, Any] = {
+            prefix: {
+                "next_due": {
+                    "status": self._next_repeater_update_times.get(prefix, 0),
+                    "telemetry": self._next_telemetry_update_times.get(prefix, 0),
+                },
+                "failures": {
+                    "status": self._repeater_consecutive_failures.get(prefix, 0),
+                    "telemetry": self._telemetry_consecutive_failures.get(prefix, 0),
+                    "since_answer": self._polls_since_answer.get(prefix, 0),
+                },
+                "auto_disabled": prefix in self._auto_disabled_devices,
+            }
+            for prefix in prefixes
+        }
+        snapshot[TRAFFIC_BUDGET_KEY] = self._rate_limiter.snapshot()
+        return snapshot
+
+    def _save_traffic_state(self) -> None:
+        """Queue a debounced save of the node schedules; legacy keeps none."""
+        if self._traffic_store is not None:
+            self._traffic_save_pending = True
+            self._traffic_store.async_delay_save(
+                self._traffic_snapshot_for_delayed_save, TRAFFIC_SAVE_DELAY
+            )
+
+    def _traffic_snapshot_for_delayed_save(self) -> dict[str, Any]:
+        """The queued write's data; once it runs, unload has nothing to flush."""
+        self._traffic_save_pending = False
+        return self._traffic_snapshot()
+
+    async def async_load_traffic_state(self) -> None:
+        """Restore the node schedules saved before the last restart."""
+        if self._traffic_store is None:
+            return
+        try:
+            stored = await self._traffic_store.async_load()
+        except Exception as ex:
+            self.logger.warning("Could not load stored node schedules: %s", ex)
+            return
+        nodes = dict(stored or {})
+        self._rate_limiter.restore(nodes.pop(TRAFFIC_BUDGET_KEY, None))
+        for prefix, state in nodes.items():
+            next_due = state.get("next_due", {})
+            failures = state.get("failures", {})
+            self._next_repeater_update_times[prefix] = next_due.get("status", 0)
+            self._next_telemetry_update_times[prefix] = next_due.get("telemetry", 0)
+            self._repeater_consecutive_failures[prefix] = failures.get("status", 0)
+            self._telemetry_consecutive_failures[prefix] = failures.get("telemetry", 0)
+            self._polls_since_answer[prefix] = failures.get(
+                "since_answer", failures.get("status", 0)
+            )
+            if state.get("auto_disabled"):
+                self._auto_disabled_devices.add(prefix)
+
+    @property
+    def _repeater_stats(self) -> dict[str, Any]:
+        """2.x attribute that was never populated, kept for companion integrations."""
+        warn_deprecated_internal(
+            "coordinator._repeater_stats",
+            "it was always empty, so drop the read and use the repeater sensors",
+        )
+        return {}
+
     @property
     def max_channels(self) -> int:
         """Get the maximum number of channels supported by the device."""
         return self._max_channels
-    
+
+    def _on_radio_connected(self) -> None:
+        """Re-arm the per-connection work the session's recovery invalidated."""
+        self._device_info_initialized = False
+        self._manual_mode_initialized = False
+        self._initial_drain_done = False
+        self._next_contact_sync = 0.0
+        self._contact_sync_backoff = CONTACT_SYNC_BACKOFF_MIN
+
+    async def async_flush_stores(self) -> None:
+        """Write out debounced store data before the entry goes away.
+
+        Home Assistant flushes pending delayed saves itself when it stops; an
+        entry unload or reload is the case it does not cover.
+        """
+        if self._store_save_pending:
+            self._store_save_pending = False
+            try:
+                await self._store.async_save(dict(self._discovered_contacts))
+            except Exception as ex:
+                _LOGGER.error("Error saving discovered contacts: %s", ex)
+        if self._neighbor_save_pending:
+            self._neighbor_save_pending = False
+            try:
+                await self._neighbor_store.async_save(self._persistable_neighbors())
+            except Exception as ex:
+                _LOGGER.error("Error saving neighbor data: %s", ex)
+        # Saving now also cancels the queued write, which would otherwise fire
+        # after an entry's removal and recreate the store it deleted. A switch
+        # to Legacy already wrote and cleared it; wait for that write here.
+        if self._traffic_switch_save is not None:
+            switch_save, self._traffic_switch_save = self._traffic_switch_save, None
+            try:
+                await switch_save
+            except Exception as ex:
+                _LOGGER.error("Error saving node schedules: %s", ex)
+        if (
+            self._traffic_save_pending
+            and self._traffic_policy == POLICY_GOVERNED
+            and self._traffic_store_handle is not None
+        ):
+            self._traffic_save_pending = False
+            try:
+                await self._traffic_store_handle.async_save(self._traffic_snapshot())
+            except Exception as ex:
+                _LOGGER.error("Error saving node schedules: %s", ex)
+
+    async def async_shutdown(self) -> None:
+        """Stop scheduled refreshes, node tasks and the entry's own listeners."""
+        await super().async_shutdown()
+        await self.async_flush_stores()
+
+        if self._channel_info_unsub is not None:
+            self._channel_info_unsub()
+            self._channel_info_unsub = None
+        if self._advert_path_unsub is not None:
+            self._advert_path_unsub()
+            self._advert_path_unsub = None
+
+        tasks = [
+            task
+            for task in (
+                *self._active_repeater_tasks.values(),
+                *self._active_telemetry_tasks.values(),
+            )
+            if not task.done()
+        ]
+        self._active_repeater_tasks.clear()
+        self._active_telemetry_tasks.clear()
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
     def _setup_channel_info_listener(self) -> None:
-        """Set up CHANNEL_INFO event listener to capture channel information."""
+        """Capture CHANNEL_INFO payloads; registered once for the entry's life."""
+        if self._channel_info_unsub is not None:
+            return
+
         def handle_channel_info(event: Event):
             try:
                 channel_idx = event.payload.get("channel_idx")
@@ -836,21 +1177,100 @@ class MeshCoreDataUpdateCoordinator(DataUpdateCoordinator):
                     self.logger.debug(f"Saved channel info for channel {channel_idx}: {event.payload}")
             except Exception as ex:
                 self.logger.error(f"Error handling CHANNEL_INFO event: {ex}")
-        
-        # Subscribe to CHANNEL_INFO events
-        self.api.mesh_core.dispatcher.subscribe(
-            EventType.CHANNEL_INFO,
-            handle_channel_info,
+
+        self._channel_info_unsub = self.api.subscribe(
+            EventType.CHANNEL_INFO, handle_channel_info
         )
         self.logger.debug("Registered CHANNEL_INFO event listener")
-    
+
+    def _setup_advert_path_listener(self) -> None:
+        """Fetch each advert's traversed path; registered once for the entry's life."""
+        if self._advert_path_unsub is not None:
+            return
+
+        def handle_advertisement(event: Event):
+            public_key = (event.payload or {}).get("public_key")
+            if public_key:
+                self.rearm_heard_node(public_key)
+                self.config_entry.async_create_background_task(
+                    self.hass,
+                    self._fetch_advert_path(public_key),
+                    f"meshcore_advert_path_{public_key[:12]}",
+                )
+
+        self._advert_path_unsub = self.api.subscribe(
+            EventType.ADVERTISEMENT, handle_advertisement
+        )
+        self.logger.debug("Registered ADVERTISEMENT event listener")
+
+    async def _fetch_advert_path(self, public_key: str) -> None:
+        """Fetch the path the last advert from this contact took.
+
+        GET_ADVERT_PATH is a local companion query (no RF traffic), so it is
+        not rate-limited. Fetching is disabled after repeated failures so
+        firmware without the command isn't queried on every advert.
+        """
+        prefix = public_key[:12]
+        if self._advert_path_disabled or prefix in self._advert_path_pending:
+            return
+        self._advert_path_pending.add(prefix)
+        try:
+            async with self._advert_path_lock:
+                # Re-checked here: the latch may have opened while this queued.
+                if self._advert_path_disabled:
+                    return
+                await self._request_advert_path(public_key, prefix)
+        finally:
+            self._advert_path_pending.discard(prefix)
+
+    async def _request_advert_path(self, public_key: str, prefix: str) -> None:
+        """Send one GET_ADVERT_PATH; caller must hold _advert_path_lock."""
+        success = False
+        try:
+            result = await self.api.exchange("get_advert_path", public_key)
+            if result and result.type == EventType.ADVERT_PATH:
+                success = True
+                payload = result.payload or {}
+                self._advert_paths[prefix] = {
+                    "adv_path": payload.get("path", ""),
+                    "adv_path_len": payload.get("path_len", -1),
+                    "adv_path_time": payload.get("timestamp"),
+                }
+                self.mark_contact_dirty(prefix)
+                self.async_update_listeners()
+        except RadioUnavailable:
+            # A dropped link says nothing about firmware support.
+            return
+        except Exception as ex:
+            self.logger.debug(f"Error fetching advert path for {prefix}: {ex}")
+        if success:
+            self._advert_path_failures = 0
+        else:
+            self._advert_path_failures += 1
+            if self._advert_path_failures >= 3 and not self._advert_path_disabled:
+                self._advert_path_disabled = True
+                self.logger.info(
+                    "Disabling advert path fetches after repeated failures "
+                    "(firmware may not support GET_ADVERT_PATH)"
+                )
+
+    def get_advert_path_data(self, pubkey_prefix: str) -> dict[str, Any]:
+        """Advert path attributes for a contact (empty dict until an advert is heard).
+
+        Accepts either full public key or 12-char prefix.
+        """
+        if not pubkey_prefix:
+            return {}
+        return self._advert_paths.get(pubkey_prefix[:12], {})
+
     async def fetch_all_channel_info(self) -> None:
         """Fetch channel info for all channels on startup."""
         self.logger.info(f"Fetching channel info for {self._max_channels} channels...")
         for channel_idx in range(self._max_channels):
             try:
-                # Use get_channel command
-                channel_info_result = await self.api.mesh_core.commands.get_channel(channel_idx)
+                channel_info_result = await self.api.exchange(
+                    "get_channel", channel_idx
+                )
                 if channel_info_result and channel_info_result.type == EventType.CHANNEL_INFO:
                     self._channel_info[channel_idx] = channel_info_result.payload
                     self.logger.debug(f"Fetched channel info for channel {channel_idx}: {channel_info_result.payload}")
@@ -866,8 +1286,10 @@ class MeshCoreDataUpdateCoordinator(DataUpdateCoordinator):
         if channel_idx not in self._channel_info:
             self.logger.debug(f"Channel {channel_idx} info not cached, attempting to fetch")
             try:
-                if self.api.mesh_core:
-                    channel_info_result = await self.api.mesh_core.commands.get_channel(channel_idx)
+                if self.api.connected:
+                    channel_info_result = await self.api.exchange(
+                        "get_channel", channel_idx
+                    )
                     if channel_info_result and channel_info_result.payload:
                         self._channel_info[channel_idx] = channel_info_result.payload
                         self.logger.debug(f"Successfully fetched channel {channel_idx} info")
@@ -881,19 +1303,20 @@ class MeshCoreDataUpdateCoordinator(DataUpdateCoordinator):
         return self._channel_info.get(channel_idx, {})
     
     async def _reset_node_path(self, contact, node_config: dict) -> bool:
-        """Reset routing path for a node and return success status."""
+        """Reset routing path for a node and return success status.
+
+        Callers decide whether a reset is due (see traffic.should_reset_path,
+        which owns the failure threshold and the per-node toggle).
+        """
         node_name = node_config.get("name", "unknown")
-        
-        # Check disable_path_reset flag
-        disable_path_reset = node_config.get(CONF_REPEATER_DISABLE_PATH_RESET, node_config.get(CONF_CLIENT_DISABLE_PATH_RESET, False))
-        if disable_path_reset:
-            self.logger.debug(f"Path reset disabled for {node_name}, skipping")
-            return False
-            
+
         try:
-            result = await self.api.mesh_core.commands.reset_path(contact)
+            result = await self.api.exchange("reset_path", contact)
             if result and result.type != EventType.ERROR:
                 self.logger.info(f"Successfully reset path for {node_name}")
+                prefix = node_config.get("pubkey_prefix")
+                if prefix:
+                    self._path_reset_pending.add(prefix)
                 return True
             else:
                 error_msg = result.payload if result and result.type == EventType.ERROR else "no response or unexpected result"
@@ -903,27 +1326,228 @@ class MeshCoreDataUpdateCoordinator(DataUpdateCoordinator):
             self.logger.warning(f"Exception resetting path for {node_name}: {ex}")
             return False
     
+    def repeater_firmware(self, pubkey_prefix: str) -> str | None:
+        """Return the last firmware version observed for a repeater."""
+        return self._repeater_firmware.get(pubkey_prefix)
+
+    def set_repeater_firmware(self, pubkey_prefix: str, version: str) -> None:
+        """Record a repeater's reported firmware version."""
+        self._repeater_firmware[pubkey_prefix] = version
+
+    def seed_repeater_firmware(self) -> None:
+        """Seed observed firmware from the device registry after a restart."""
+        device_registry = dr.async_get(self.hass)
+        identifier_prefix = f"{self.config_entry.entry_id}_repeater_"
+        for device in dr.async_entries_for_config_entry(
+            device_registry, self.config_entry.entry_id
+        ):
+            if not device.sw_version:
+                continue
+            for domain, identifier in device.identifiers:
+                if domain == DOMAIN and identifier.startswith(identifier_prefix):
+                    prefix = identifier[len(identifier_prefix):]
+                    self._repeater_firmware.setdefault(prefix, device.sw_version)
+
+    def apply_traffic_policy(self, policy: TrafficPolicy) -> None:
+        """Switch the live traffic policy, keeping the node schedules in place."""
+        if policy == self._traffic_policy:
+            return
+        if self._traffic_save_pending and policy != POLICY_GOVERNED:
+            # Write the Governed state now, while the snapshot still holds the
+            # Governed budget. Saving also cancels the queued write, which
+            # would otherwise store the Legacy budget in the Governed file.
+            self._traffic_save_pending = False
+            self._traffic_switch_save = self.hass.async_create_task(
+                self._traffic_store_handle.async_save(self._traffic_snapshot()),
+                "meshcore traffic store save on policy switch",
+            )
+        self._traffic_policy = policy
+        self._rate_limiter = MeshBudget(policy)
+        self._traffic_store = self._governed_traffic_store(policy)
+        self._save_traffic_state()
+
+    def _governed_traffic_store(
+        self, policy: TrafficPolicy
+    ) -> Store[dict[str, Any]] | None:
+        """The entry's traffic store under Governed, created once; None otherwise."""
+        if policy != POLICY_GOVERNED:
+            return None
+        if self._traffic_store_handle is None:
+            self._traffic_store_handle = Store(
+                self.hass, 1, f"{DOMAIN}.traffic_{self.config_entry.entry_id}"
+            )
+        return self._traffic_store_handle
+
     def update_telemetry_settings(self, config_entry: ConfigEntry) -> None:
-        """Update telemetry settings from config entry."""
-        self._self_telemetry_enabled = config_entry.data.get(CONF_SELF_TELEMETRY_ENABLED, False)
-        self._self_telemetry_interval = config_entry.data.get(CONF_SELF_TELEMETRY_INTERVAL, DEFAULT_SELF_TELEMETRY_INTERVAL)
-        self._self_diagnostics_enabled = config_entry.data.get(CONF_SELF_DIAGNOSTICS_ENABLED, False)
-        self._self_diagnostics_interval = config_entry.data.get(CONF_SELF_DIAGNOSTICS_INTERVAL, DEFAULT_SELF_DIAGNOSTICS_INTERVAL)
-        self._tracked_repeaters = config_entry.data.get(CONF_REPEATER_SUBSCRIPTIONS, [])
-        self._tracked_clients = config_entry.data.get(CONF_TRACKED_CLIENTS, [])
-        self._auto_cleanup_stale_contacts = config_entry.data.get(
-            CONF_AUTO_CLEANUP_STALE_CONTACTS, False
-        )
-        self._stale_contact_days = config_entry.data.get(
-            CONF_STALE_CONTACT_DAYS, DEFAULT_STALE_CONTACT_DAYS
-        )
-        self._auto_cleanup_stale_neighbors = config_entry.data.get(
-            CONF_AUTO_CLEANUP_STALE_NEIGHBORS, False
-        )
-        self._stale_neighbor_days = config_entry.data.get(
-            CONF_STALE_NEIGHBOR_DAYS, DEFAULT_STALE_NEIGHBOR_DAYS
-        )
+        """Re-read the entry's settings into the live coordinator."""
+        self.settings = Settings.from_entry(config_entry)
+        self._self_telemetry_enabled = self.settings.self_telemetry_enabled
+        self._self_telemetry_interval = self.settings.self_telemetry_interval
+        self._self_diagnostics_enabled = self.settings.self_diagnostics_enabled
+        self._self_diagnostics_interval = self.settings.self_diagnostics_interval
+        self._tracked_repeaters = self.settings.repeater_records
+        self._tracked_clients = self.settings.client_records
+        self._auto_cleanup_stale_contacts = self.settings.auto_cleanup_stale_contacts
+        self._stale_contact_days = self.settings.stale_contact_days
+        self._auto_cleanup_stale_neighbors = self.settings.auto_cleanup_stale_neighbors
+        self._stale_neighbor_days = self.settings.stale_neighbor_days
         _LOGGER.debug(f"Updated telemetry settings - Enabled: {self._self_telemetry_enabled}, Interval: {self._self_telemetry_interval}, Tracked clients: {len(self._tracked_clients)}")
+
+    def seed_tracked_node(self, pubkey_prefix: str) -> None:
+        """Arm a node the user just started tracking, as a fresh setup would.
+
+        Its first poll is due immediately, it carries no inherited failures,
+        and its inactivity clock starts now rather than at the coordinator's
+        start time, which a long-running entry would already have passed.
+        """
+        if not pubkey_prefix:
+            return
+        self._polls_since_answer.pop(pubkey_prefix, None)
+        self._auto_disabled_devices.discard(pubkey_prefix)
+        self._last_successful_request[pubkey_prefix] = time.time()
+        self._restart_backoff(pubkey_prefix)
+
+    def _restart_backoff(self, pubkey_prefix: str) -> None:
+        """Make a node's polls due now, with no failures behind them."""
+        self._next_repeater_update_times[pubkey_prefix] = 0
+        self._next_telemetry_update_times[pubkey_prefix] = 0
+        self._repeater_consecutive_failures.pop(pubkey_prefix, None)
+        self._telemetry_consecutive_failures.pop(pubkey_prefix, None)
+        self._save_traffic_state()
+
+    def rearm_heard_node(self, public_key: str) -> None:
+        """Resume governed polling when a struggling tracked node advertises.
+
+        Covers auto-disabled nodes and tracked nodes still backing off after
+        failed polls: hearing the node means it is reachable again, so its
+        next poll is due now and its backoff starts over. An advert is not an
+        answer, though. A repeater that rebooted and lost our login still
+        adverts, so the failures that lead to a new login and the time of the
+        last answer are kept. Only an auto-disabled node gets a new inactivity
+        clock, or the next tick would disable it again.
+        """
+        if self._traffic_policy != POLICY_GOVERNED:
+            return
+        struggling = set(self._auto_disabled_devices)
+        for failures in (
+            self._repeater_consecutive_failures,
+            self._telemetry_consecutive_failures,
+        ):
+            struggling.update(prefix for prefix, count in failures.items() if count)
+        for prefix in struggling:
+            if not public_key.startswith(prefix):
+                continue
+            if prefix in self._auto_disabled_devices:
+                self._auto_disabled_devices.discard(prefix)
+                self._resumed_at[prefix] = time.time()
+            self._restart_backoff(prefix)
+
+    def record_status_response(self, public_key: str) -> None:
+        """Stamp a tracked node's last success from a status answered outside a poll.
+
+        A manual ``req_status_sync`` refreshes the node's stats sensors, so its
+        online sensor should agree instead of waiting for the next scheduled poll.
+        Governed also ends the node's backoff or auto-disable, as an answered
+        poll would.
+        """
+        if not public_key:
+            return
+        stamped = False
+        for node_config in (*self._tracked_repeaters, *self._tracked_clients):
+            prefix = node_config.get("pubkey_prefix", "")
+            if prefix and public_key.startswith(prefix):
+                self._last_successful_request[prefix] = time.time()
+                self._polls_since_answer.pop(prefix, None)
+                if self._traffic_policy == POLICY_GOVERNED:
+                    self._repeater_consecutive_failures.pop(prefix, None)
+                    self._auto_disabled_devices.discard(prefix)
+                    next_poll = self._current_time() + self.get_device_update_interval(prefix)
+                    if self._next_repeater_update_times.get(prefix, 0) > next_poll:
+                        self._next_repeater_update_times[prefix] = next_poll
+                stamped = True
+        if stamped:
+            self._save_traffic_state()
+            self.async_update_listeners()
+
+    def forget_tracked_node(self, pubkey_prefix: str, node_type: str) -> None:
+        """Drop every trace of a node the user stopped tracking.
+
+        Cancels its in-flight polls, clears the schedules, counters and
+        reliability stats it owned, and removes its entities and its device.
+        The node stays a mesh contact: its discovered record and its contact
+        entity are left alone.
+        """
+        if not pubkey_prefix:
+            return
+
+        for tasks in (self._active_repeater_tasks, self._active_telemetry_tasks):
+            task = tasks.pop(pubkey_prefix, None)
+            if task is not None and not task.done():
+                task.cancel()
+
+        for node_state in (
+            self._next_repeater_update_times,
+            self._next_telemetry_update_times,
+            self._repeater_consecutive_failures,
+            self._telemetry_consecutive_failures,
+            self._polls_since_answer,
+            self._last_successful_request,
+            self._resumed_at,
+            self._repeater_login_times,
+            self._repeater_firmware,
+        ):
+            node_state.pop(pubkey_prefix, None)
+        self._auto_disabled_devices.discard(pubkey_prefix)
+        self._path_reset_pending.discard(pubkey_prefix)
+        for stat in ("request_successes", "request_failures"):
+            self._reliability_stats.pop(f"{pubkey_prefix}_{stat}", None)
+        for key in [k for k in self._deferred_nodes if k[0] == pubkey_prefix]:
+            self._deferred_nodes.pop(key, None)
+        for key in [k for k in self._last_defer_log if k[0] == pubkey_prefix]:
+            self._last_defer_log.pop(key, None)
+
+        if node_type == NODE_REPEATER:
+            self.cleanup_neighbor_entities(pubkey_prefix)
+
+        self._remove_node_device(pubkey_prefix, node_type)
+        self._save_traffic_state()
+
+    def _remove_node_device(self, pubkey_prefix: str, node_type: str) -> None:
+        """Remove a tracked node's device and every entity that sat on it.
+
+        Telemetry sensors and GPS trackers live on the same device, so the
+        managers are told to forget the node too: without that they would keep
+        pushing to deregistered entities and a re-add in the same session would
+        recreate nothing.
+        """
+        device_id = f"{self.config_entry.entry_id}_{node_type}_{pubkey_prefix}"
+        device_registry = dr.async_get(self.hass)
+        device = find_device(self.hass, self.config_entry.entry_id, device_id)
+        if device is not None:
+            entity_registry = er.async_get(self.hass)
+            removed = [
+                entity.entity_id
+                for entity in er.async_entries_for_device(
+                    entity_registry, device.id, include_disabled_entities=True
+                )
+            ]
+            for entity_id in removed:
+                entity_registry.async_remove(entity_id)
+            device_registry.async_remove_device(device.id)
+            _LOGGER.info(
+                "Removed untracked %s %s: device and %d entities",
+                node_type, pubkey_prefix[:6], len(removed),
+            )
+
+        for manager, cache_name in (
+            (getattr(self, "telemetry_manager", None), "discovered_sensors"),
+            (getattr(self, "device_tracker_manager", None), "discovered_trackers"),
+        ):
+            cache = getattr(manager, cache_name, None)
+            if cache is None:
+                continue
+            for key in [k for k in cache if k.startswith(pubkey_prefix)]:
+                del cache[key]
 
     def _current_time(self) -> int:
         """Return current time as integer seconds since epoch."""
@@ -943,23 +1567,32 @@ class MeshCoreDataUpdateCoordinator(DataUpdateCoordinator):
         return neighbor_pubkey[:6].upper()
 
     async def _fetch_repeater_neighbors(self, contact, repeater_name: str, pubkey_prefix: str):
-        """Fetch neighbor data for a repeater after a successful status request.
+        """Page a repeater's neighbour table after a successful status request.
 
-        Calls the SDK's fetch_all_neighbours() binary command and stores the
-        result in self._repeater_neighbors. Creates new sensor entities for
-        any neighbors not previously seen. Tracks sightings as timestamps in
-        a rolling 48h window (seen_timestamps). Persists neighbor data to
-        storage for survival across restarts.
+        Stores the result in ``_repeater_neighbors``, persists it, creates
+        sensors for neighbours not seen before, and tracks sightings as
+        timestamps in a rolling 48 h window.
         """
+        lane = classify_lane(OP_NEIGHBOURS, contact)
+        cost = request_cost(lane, contact)
+
+        def charge_page(_page: int) -> bool:
+            """Pay for one more page; legacy paid for the whole scan up front."""
+            if self._traffic_policy != POLICY_GOVERNED:
+                return True
+            return self._rate_limiter.try_consume(lane, cost, scheduled=True)
+
         try:
-            # Check rate limiter before making mesh request
-            if not self._rate_limiter.try_consume(1):
+            # Legacy pays one token for the whole scan; governed pays per page.
+            if not self._rate_limiter.try_consume(lane, cost, scheduled=True):
                 self.logger.debug(f"Rate limited: skipping neighbor fetch for {repeater_name}")
                 return
 
             self.logger.debug(f"Fetching neighbors for repeater {repeater_name} ({pubkey_prefix})")
-            result = await self.api.mesh_core.commands.fetch_all_neighbours(
-                contact, pubkey_prefix_length=NEIGHBOR_PUBKEY_PREFIX_LENGTH
+            result = await self.api.fetch_neighbours(
+                contact,
+                pubkey_prefix_length=NEIGHBOR_PUBKEY_PREFIX_LENGTH,
+                page_cb=charge_page,
             )
 
             if not result or "neighbours" not in result:
@@ -970,9 +1603,17 @@ class MeshCoreDataUpdateCoordinator(DataUpdateCoordinator):
             now = time.time()
             updated_neighbors = {}
 
-            # Get existing data before iteration (for seen_timestamps carry-over)
             existing = self._repeater_neighbors.get(pubkey_prefix, {})
             cutoff = now - SEEN_WINDOW_SECS
+
+            # A repeater keeps reporting neighbours it last heard long ago. With
+            # auto-removal on, storing one that is already past the threshold
+            # would bring back what the daily cleanup removes.
+            removal_age = (
+                self._stale_neighbor_days * 86400
+                if self._auto_cleanup_stale_neighbors and self._stale_neighbor_days > 0
+                else None
+            )
 
             for neighbour in neighbours:
                 if not neighbour or not isinstance(neighbour, dict):
@@ -982,32 +1623,19 @@ class MeshCoreDataUpdateCoordinator(DataUpdateCoordinator):
                     continue
                 n_snr = neighbour.get("snr", 0)
                 n_secs_ago = neighbour.get("secs_ago", 0)
+                if removal_age is not None and n_secs_ago > removal_age:
+                    continue
 
-                # Track sightings as timestamps in a rolling 48h window.
-                # The firmware computes secs_ago from its own RTC, so if secs_ago
-                # decreased since last poll, heard_timestamp was refreshed — the
-                # neighbor was heard again. If secs_ago grew or stayed the same,
-                # nothing new happened.
+                # Compare against the aged previous reading, including downtime.
                 existing_data = existing.get(n_pubkey, {})
-                prev_secs_ago = existing_data.get("secs_ago")
-
-                # Carry forward existing timestamps, pruning entries older than 48h
-                prev_timestamps = existing_data.get("seen_timestamps", [])
-                seen_timestamps = [t for t in prev_timestamps if t > cutoff]
-
-                # Only record a sighting if the neighbor was actually heard
-                # within the 48h window.  After an HA restart the stored
-                # secs_ago is inflated by the elapsed downtime, so the
-                # "n_secs_ago < prev_secs_ago" comparison would incorrectly
-                # treat every stale neighbor as newly heard.
-                if n_secs_ago <= SEEN_WINDOW_SECS:
-                    if prev_secs_ago is None:
-                        # First sighting — always record it
-                        seen_timestamps.append(now)
-                    elif n_secs_ago < prev_secs_ago:
-                        # secs_ago decreased — firmware heard this neighbor again
-                        seen_timestamps.append(now)
-                # else: stale (>48h) or secs_ago grew/stayed same — don't record
+                prev_secs_ago = self.neighbor_age(existing_data, now) if existing_data else None
+                seen_timestamps = [
+                    t for t in existing_data.get("seen_timestamps", []) if t > cutoff
+                ]
+                if n_secs_ago <= SEEN_WINDOW_SECS and (
+                    prev_secs_ago is None or n_secs_ago < prev_secs_ago
+                ):
+                    seen_timestamps.append(now)
 
                 updated_neighbors[n_pubkey] = {
                     "pubkey": n_pubkey,
@@ -1018,23 +1646,16 @@ class MeshCoreDataUpdateCoordinator(DataUpdateCoordinator):
                     "seen_timestamps": seen_timestamps,
                 }
 
-            # Preserve neighbors from previous polls that aren't in this response
-            # (they may still be valid, just not in the current page)
+            # Preserve absent neighbours' last-heard time, even on partial scans.
             for n_pubkey, n_data in existing.items():
                 if n_pubkey not in updated_neighbors:
-                    # Keep old data but don't update last_updated — staleness
-                    # is tracked via secs_ago from the most recent poll that included it.
-                    # Prune seen_timestamps so stale entries don't inflate the count.
                     prev_ts = n_data.get("seen_timestamps", [])
                     n_data["seen_timestamps"] = [t for t in prev_ts if t > cutoff]
                     updated_neighbors[n_pubkey] = n_data
 
             self._repeater_neighbors[pubkey_prefix] = updated_neighbors
+            self._save_neighbor_data()
 
-            # Persist neighbor data (strip resolved_name — resolved live from contacts)
-            await self._save_neighbor_data()
-
-            # Create sensor entities for any new neighbors
             new_neighbors = []
             for n_pubkey in updated_neighbors:
                 sensor_key = f"{pubkey_prefix}:{n_pubkey}"
@@ -1043,7 +1664,7 @@ class MeshCoreDataUpdateCoordinator(DataUpdateCoordinator):
                     self._created_neighbor_sensors.add(sensor_key)
 
             if new_neighbors and hasattr(self, "sensor_add_entities") and self.sensor_add_entities:
-                from .sensor import MeshCoreNeighborSensor, MeshCoreNeighborSeenSensor
+                from .sensor import MeshCoreNeighborSeenSensor, MeshCoreNeighborSensor
                 new_entities = []
                 for n_pubkey in new_neighbors:
                     try:
@@ -1079,6 +1700,28 @@ class MeshCoreDataUpdateCoordinator(DataUpdateCoordinator):
         except Exception as ex:
             self.logger.warning(f"Exception fetching neighbors for {repeater_name}: {ex}")
 
+    def _remove_neighbor_entities(self, entity_registry, unique_id_prefix: str) -> list[str]:
+        """Remove every neighbour entity under a unique_id prefix; return their ids.
+
+        Their long-term statistics go too. Home Assistant keeps the statistics
+        of a removed entity until someone clears them, so each removed
+        neighbour would otherwise leave two orphaned statistics behind.
+        """
+        removed = [
+            entity.entity_id
+            for entity in list(entity_registry.entities.values())
+            if entity.platform == DOMAIN
+            and (entity.unique_id or "").startswith(unique_id_prefix)
+        ]
+        for entity_id in removed:
+            entity_registry.async_remove(entity_id)
+        if removed and "recorder" in self.hass.config.components:
+            # Imported here because it is needed only when entities are removed.
+            from homeassistant.components.recorder import get_instance
+
+            get_instance(self.hass).async_clear_statistics(removed)
+        return removed
+
     def _persistable_neighbors(self) -> dict:
         """Return neighbor data suitable for persistence (no transient fields)."""
         result = {}
@@ -1090,41 +1733,38 @@ class MeshCoreDataUpdateCoordinator(DataUpdateCoordinator):
                 }
         return result
 
-    async def _save_neighbor_data(self) -> None:
-        """Save current neighbor data to persistent storage."""
-        try:
-            await self._neighbor_store.async_save(self._persistable_neighbors())
-        except Exception as ex:
-            _LOGGER.error("Error saving neighbor data: %s", ex)
+    def _save_neighbor_data(self) -> None:
+        """Queue a debounced write of the neighbour table."""
+        self._neighbor_save_pending = True
+        self._neighbor_store.async_delay_save(
+            self._persistable_neighbors, STORE_SAVE_DELAY
+        )
+
+    @staticmethod
+    def neighbor_age(data: dict, now: float | None = None) -> int:
+        """Age a reading from the repeater's last-heard time."""
+        if now is None:
+            now = time.time()
+        return max(0, int(now - data.get("last_updated", now) + data.get("secs_ago", 0)))
 
     async def _cleanup_stale_neighbors(self, days_threshold: int) -> int:
         """Remove neighbors whose last_heard exceeds the age threshold.
 
-        Uses last_heard = last_updated - secs_ago (the actual time the repeater
-        heard the neighbor, not the poll time).
-
-        Three-phase approach mirroring stale contacts cleanup:
-        1. Collect stale neighbors (no side effects)
-        2. Remove entities + in-memory data in batches
-        3. Persist and refresh state
-
-        Returns the number of neighbors removed.
+        ``last_heard`` is ``last_updated - secs_ago``: when the repeater
+        actually heard the neighbour, not when HA polled for it.
         """
-        from homeassistant.helpers import entity_registry as er
-
         now = time.time()
         threshold_seconds = days_threshold * 86400
         entity_registry = er.async_get(self.hass)
 
-        # Phase 1: Collect stale neighbors across all repeaters
-        stale_entries: list[tuple[str, str, str]] = []  # (repeater_prefix, neighbor_pubkey, resolved_name)
+        # (repeater_prefix, neighbor_pubkey, resolved_name)
+        stale_entries: list[tuple[str, str, str]] = []
         for rptr_prefix, neighbors in self._repeater_neighbors.items():
             for n_pubkey, n_data in neighbors.items():
                 last_updated = n_data.get("last_updated", 0)
                 secs_ago = n_data.get("secs_ago", 0)
 
-                # Skip neighbors with no data yet (just loaded from storage
-                # without a poll)
+                # Loaded from storage but never polled: nothing to age yet
                 if last_updated == 0 and secs_ago == 0:
                     continue
 
@@ -1140,28 +1780,18 @@ class MeshCoreDataUpdateCoordinator(DataUpdateCoordinator):
             )
             return 0
 
-        # Phase 2: Remove in batches, yielding the event loop between each
-        # batch so WebSocket clients can drain their message queues.
+        # Yields the event loop between batches so WebSocket clients can drain
         batch_size = 10
         removed_count = 0
 
         for i, (rptr_prefix, n_pubkey, resolved_name) in enumerate(stale_entries):
-            # Remove both sensor entities (SNR + Seen) from entity registry
-            unique_id_prefix = (
+            self._remove_neighbor_entities(
+                entity_registry,
                 f"{self.config_entry.entry_id}_repeater_{rptr_prefix}"
-                f"_neighbor_{n_pubkey[:12]}"
+                f"_neighbor_{n_pubkey[:12]}",
             )
-            for entity in list(entity_registry.entities.values()):
-                if entity.platform == DOMAIN and (entity.unique_id or "").startswith(unique_id_prefix):
-                    entity_registry.async_remove(entity.entity_id)
-
-            # Remove from created sensors tracking
-            sensor_key = f"{rptr_prefix}:{n_pubkey}"
-            self._created_neighbor_sensors.discard(sensor_key)
-
-            # Remove from in-memory neighbor data
-            repeater_neighbors = self._repeater_neighbors.get(rptr_prefix, {})
-            repeater_neighbors.pop(n_pubkey, None)
+            self._created_neighbor_sensors.discard(f"{rptr_prefix}:{n_pubkey}")
+            self._repeater_neighbors.get(rptr_prefix, {}).pop(n_pubkey, None)
 
             removed_count += 1
             _LOGGER.debug(
@@ -1169,16 +1799,12 @@ class MeshCoreDataUpdateCoordinator(DataUpdateCoordinator):
                 resolved_name, n_pubkey[:6], rptr_prefix[:6],
             )
 
-            # Yield the event loop every batch_size removals
             if (i + 1) % batch_size == 0:
                 await asyncio.sleep(0)
 
-        # Phase 3: Persist and refresh once after all removals
         if removed_count > 0:
-            await self._save_neighbor_data()
-
-            updated_data = dict(self.data) if self.data else {}
-            self.async_set_updated_data(updated_data)
+            self._save_neighbor_data()
+            self.async_update_listeners()
 
         _LOGGER.info(
             "Stale neighbor cleanup: removed %d neighbors older than %d days",
@@ -1189,24 +1815,19 @@ class MeshCoreDataUpdateCoordinator(DataUpdateCoordinator):
     async def async_load_neighbor_data(self) -> None:
         """Load persisted neighbor data from storage.
 
-        Must be called before sensor platform setup so that sensor.py can
-        recreate neighbor sensor entities from the persisted data. Does NOT
-        populate _created_neighbor_sensors — that is done by sensor.py when
-        it actually instantiates the sensor objects.
+        Must run before sensor platform setup so sensor.py can recreate the
+        entities. Leaves ``_created_neighbor_sensors`` alone: sensor.py fills
+        it when it instantiates the sensors.
         """
         if self._neighbor_data_loaded:
             return
         try:
             stored = await self._neighbor_store.async_load()
             if stored:
-                now = time.time()
-                for rptr_prefix, neighbors in stored.items():
+                for _rptr_prefix, neighbors in stored.items():
                     for n_pubkey, n_data in neighbors.items():
-                        last_updated = n_data.get("last_updated", now)
-                        elapsed = now - last_updated
-                        n_data["secs_ago"] = n_data.get("secs_ago", 0) + int(elapsed)
                         n_data["resolved_name"] = self.resolve_neighbor_name(n_pubkey)
-                        # Migrate from seen_count (integer) to seen_timestamps (list)
+                        # Migrate seen_count (int) to seen_timestamps (list)
                         if "seen_count" in n_data and "seen_timestamps" not in n_data:
                             n_data["seen_timestamps"] = []
                             del n_data["seen_count"]
@@ -1221,93 +1842,104 @@ class MeshCoreDataUpdateCoordinator(DataUpdateCoordinator):
         self._neighbor_data_loaded = True
 
     def cleanup_neighbor_entities(self, pubkey_prefix: str) -> int:
-        """Remove all neighbor sensor entities for a repeater from the entity registry.
+        """Drop a repeater's neighbour sensors when its toggle is turned off.
 
-        Called when the neighbors_enabled toggle is turned off for a repeater.
-        Removes both SNR and Seen sensor entities, clears in-memory tracking,
-        and removes persisted data for this repeater.
-        Returns the number of entities removed.
+        Removes the SNR and Seen entities, the in-memory tracking and the
+        persisted data. Returns the number of entities removed.
         """
-        from homeassistant.helpers import entity_registry as er
-
         entity_registry = er.async_get(self.hass)
-        unique_id_prefix = f"{self.config_entry.entry_id}_repeater_{pubkey_prefix}_neighbor_"
-        removed = 0
+        removed_ids = self._remove_neighbor_entities(
+            entity_registry,
+            f"{self.config_entry.entry_id}_repeater_{pubkey_prefix}_neighbor_",
+        )
+        for entity_id in removed_ids:
+            _LOGGER.info("Removing neighbor entity: %s", entity_id)
 
-        for entity in list(entity_registry.entities.values()):
-            if entity.platform == DOMAIN and (entity.unique_id or "").startswith(unique_id_prefix):
-                _LOGGER.info("Removing neighbor entity: %s", entity.entity_id)
-                entity_registry.async_remove(entity.entity_id)
-                removed += 1
-
-        # Clear in-memory tracking for this repeater's neighbors
         self._repeater_neighbors.pop(pubkey_prefix, None)
         self._created_neighbor_sensors = {
             k for k in self._created_neighbor_sensors
             if not k.startswith(f"{pubkey_prefix}:")
         }
+        self._save_neighbor_data()
 
-        # Remove persisted data for this repeater and save
-        self.hass.async_create_task(self._save_neighbor_data())
-
-        if removed:
+        if removed_ids:
             _LOGGER.info(
                 "Cleaned up %d neighbor entities for repeater %s",
-                removed, pubkey_prefix[:6]
+                len(removed_ids), pubkey_prefix[:6]
             )
 
-        return removed
+        return len(removed_ids)
 
     async def _update_repeater(self, repeater_config):
-        """Update a repeater and schedule the next update.
+        """Request a repeater's status, logging in first when it keeps failing.
 
-        
-        This runs as a separate task so it doesn't block the main update loop.
-        If we fail to get stats multiple times, we'll try to login.
+        A sensor node is asked for telemetry instead: its firmware never
+        answers a status request.
+
+        Runs as its own background task so the coordinator tick never blocks on
+        the mesh.
         """
-        # add a random delay to avoid all repeaters updating at the same time
-        # 0-30 seconds random delay
-        random_delay = random.uniform(0, MAX_RANDOM_DELAY)
-        await asyncio.sleep(random_delay)
+        await asyncio.sleep(random.uniform(0, MAX_RANDOM_DELAY))
 
-        
         pubkey_prefix = repeater_config.get("pubkey_prefix")
         repeater_name = repeater_config.get("name")
-        
         if not pubkey_prefix or not repeater_name:
             self.logger.warning(f"Cannot update repeater with missing pubkey_prefix or name: {repeater_config}")
             return
-            
+
+        update_interval = self._effective_update_interval(
+            repeater_config.get(
+                CONF_REPEATER_UPDATE_INTERVAL, DEFAULT_REPEATER_UPDATE_INTERVAL
+            )
+        )
+        lane: Lane = LANE_FLOOD
         try:
-            # Find the contact by public key prefix
-            contact = self.api.mesh_core.get_contact_by_key_prefix(pubkey_prefix)
+            contact = self.api.contact_by_prefix(pubkey_prefix)
             if not contact:
-                self.logger.warning(f"Could not find repeater contact with pubkey_prefix: {pubkey_prefix}")
-                # Don't count this as a failure since the contact isn't found
+                # A contact we cannot find was never asked, so it never failed:
+                # warn once and wait the node's own interval, not one tick.
+                if pubkey_prefix not in self._missing_contacts_logged:
+                    self._missing_contacts_logged.add(pubkey_prefix)
+                    self.logger.warning(
+                        "Could not find repeater contact with pubkey_prefix: %s", pubkey_prefix
+                    )
+                self._next_repeater_update_times[pubkey_prefix] = (
+                    self._current_time() + update_interval
+                )
                 return
-                
-            # Get the current failure count
+            self._missing_contacts_logged.discard(pubkey_prefix)
+
             failure_count = self._repeater_consecutive_failures.get(pubkey_prefix, 0)
+            login_failures = max(failure_count, self._polls_since_answer.get(pubkey_prefix, 0))
+            polls_telemetry = contact.get("type") == NodeType.SENSOR
+            operation = OP_TELEMETRY if polls_telemetry else OP_STATUS
+            has_path = contact.get("out_path_len", -1) > -1
+            lane = classify_lane(
+                operation, contact, path_reset=pubkey_prefix in self._path_reset_pending
+            )
+            cost = request_cost(lane, contact)
 
-            # Check if we need to login (only after failures and not too recently)
-            needs_failure_recovery = failure_count >= MAX_REPEATER_FAILURES_BEFORE_LOGIN
-            last_login_time = self._repeater_login_times.get(pubkey_prefix, 0)
-            time_since_login = self._current_time() - last_login_time
-            login_cooldown = 3600  # 1 hour in seconds
+            if should_login(
+                self._traffic_policy,
+                login_failures,
+                self._repeater_login_times.get(pubkey_prefix, 0),
+                self._current_time(),
+            ):
+                self.logger.info(f"Attempting login to repeater {repeater_name} after {login_failures} failures")
 
-            if needs_failure_recovery and time_since_login >= login_cooldown:
-                self.logger.info(f"Attempting login to repeater {repeater_name} after {failure_count} failures")
-
-                # Check rate limiter before making mesh request
-                if not self._rate_limiter.try_consume(1):
+                if not self._rate_limiter.try_consume(lane, cost, scheduled=True):
                     self.logger.debug(f"Rate limited: skipping login to {repeater_name}")
-                    self._increment_failure(pubkey_prefix)
-                    update_interval = repeater_config.get(CONF_REPEATER_UPDATE_INTERVAL, DEFAULT_REPEATER_UPDATE_INTERVAL)
-                    self._apply_repeater_backoff(pubkey_prefix, failure_count + 1, update_interval)
+                    if denial_counts_as_failure(self._traffic_policy):
+                        # Legacy has never counted this one against the
+                        # consecutive counter, only against the reliability stat.
+                        self._increment_failure(pubkey_prefix)
+                        self._apply_backoff(pubkey_prefix, failure_count + 1, update_interval)
+                    else:
+                        self._defer_node(pubkey_prefix, repeater_name, lane, OP_STATUS, cost)
                     return
 
                 try:
-                    login_result = await self.api.mesh_core.commands.send_login_sync(
+                    login_result = await self.api.login(
                         contact,
                         repeater_config.get(CONF_REPEATER_PASSWORD, "")
                     )
@@ -1317,6 +1949,9 @@ class MeshCoreDataUpdateCoordinator(DataUpdateCoordinator):
                         self._increment_success(pubkey_prefix)
                         self._repeater_login_times[pubkey_prefix] = self._current_time()
                         self._repeater_consecutive_failures[pubkey_prefix] = 0
+                        self._polls_since_answer.pop(pubkey_prefix, None)
+                        if self._traffic_policy == POLICY_GOVERNED:
+                            failure_count = 0  # legacy keeps counting from before the login
                     else:
                         self.logger.error(f"Login to repeater {repeater_name} failed or timed out")
                         self._increment_failure(pubkey_prefix)
@@ -1325,201 +1960,295 @@ class MeshCoreDataUpdateCoordinator(DataUpdateCoordinator):
                 except Exception as ex:
                     self.logger.error(f"Exception during login to repeater {repeater_name}: {ex}")
                     self._increment_failure(pubkey_prefix)
-                    # Update login time to enforce cooldown even on exception
+                    # Cooldown applies even when the attempt itself blew up
                     self._repeater_login_times[pubkey_prefix] = self._current_time()
                 await asyncio.sleep(1)
-            
-            # Request status from the repeater
-            self.logger.debug(f"Sending status request to repeater: {repeater_name} ({pubkey_prefix})")
 
-            # Check rate limiter before making mesh request
-            if not self._rate_limiter.try_consume(1):
-                self.logger.debug(f"Rate limited: skipping status request to {repeater_name}")
-                new_failure_count = failure_count + 1
-                self._repeater_consecutive_failures[pubkey_prefix] = new_failure_count
-                self._increment_failure(pubkey_prefix)
-                update_interval = repeater_config.get(CONF_REPEATER_UPDATE_INTERVAL, DEFAULT_REPEATER_UPDATE_INTERVAL)
-                self._apply_repeater_backoff(pubkey_prefix, new_failure_count, update_interval)
+            self.logger.debug(
+                f"Sending {operation} request to repeater: {repeater_name} ({pubkey_prefix})"
+            )
+
+            if not self._rate_limiter.try_consume(lane, cost, scheduled=True):
+                self.logger.debug(f"Rate limited: skipping {operation} request to {repeater_name}")
+                if denial_counts_as_failure(self._traffic_policy):
+                    await self._record_node_failure(
+                        pubkey_prefix, failure_count + 1, update_interval, "repeater"
+                    )
+                else:
+                    self._defer_node(pubkey_prefix, repeater_name, lane, OP_STATUS, cost)
                 return
 
-            result = await self.api.mesh_core.commands.req_status_sync(contact)
-            _LOGGER.debug(f"Status response received: {result}")
+            self._begin_attempt(pubkey_prefix, OP_STATUS)
+            if polls_telemetry:
+                response = await self.api.req_telemetry(contact)
+                result = response.payload.get("lpp") if response else None
+            else:
+                response = await self.api.req_status(contact)
+                result = response.payload if response else None
+            _LOGGER.debug(f"{operation.capitalize()} response received: {result}")
 
-
-            # Handle response -- req_status_sync returns a payload dict or None
             if not result:
-                self.logger.warning(f"Error requesting status from repeater {repeater_name}: no response (timeout or send failure)")
-                # Increment failure count and apply backoff
-                new_failure_count = failure_count + 1
-                self._repeater_consecutive_failures[pubkey_prefix] = new_failure_count
-                self._increment_failure(pubkey_prefix)
-
-                # Reset path after configured failures if there's an established path
-                if new_failure_count >= MAX_FAILURES_BEFORE_PATH_RESET and contact and contact.get("out_path_len", -1) > -1:
-                    await self._reset_node_path(contact, repeater_config)
-
-                update_interval = repeater_config.get(CONF_REPEATER_UPDATE_INTERVAL, DEFAULT_REPEATER_UPDATE_INTERVAL)
-                self._apply_repeater_backoff(pubkey_prefix, new_failure_count, update_interval)
-            elif result.get('uptime', 0) == 0:
+                self.logger.warning(f"Error requesting {operation} from repeater {repeater_name}: no response (timeout or send failure)")
+                await self._record_node_failure(
+                    pubkey_prefix, failure_count + 1, update_interval, "repeater",
+                    node_config=repeater_config, contact=contact, has_path=has_path,
+                    lane=lane,
+                )
+            elif not polls_telemetry and result.get('uptime', 0) == 0:
                 self.logger.warning(f"Malformed status response from repeater {repeater_name}: {result}")
-                new_failure_count = failure_count + 1
-                self._repeater_consecutive_failures[pubkey_prefix] = new_failure_count
-                self._increment_failure(pubkey_prefix)
-                update_interval = repeater_config.get(CONF_REPEATER_UPDATE_INTERVAL, DEFAULT_REPEATER_UPDATE_INTERVAL)
-                self._apply_repeater_backoff(pubkey_prefix, new_failure_count, update_interval)
+                await self._record_node_failure(
+                    pubkey_prefix, failure_count + 1, update_interval, "repeater", lane=lane
+                )
             else:
                 self.logger.debug(f"Successfully updated repeater {repeater_name}")
-                # Reset failure count on success
                 self._repeater_consecutive_failures[pubkey_prefix] = 0
+                self._polls_since_answer.pop(pubkey_prefix, None)
                 self._increment_success(pubkey_prefix)
 
-                # Fetch neighbor data while we have a good connection (if enabled)
-                if repeater_config.get(CONF_REPEATER_NEIGHBORS_ENABLED, False):
+                if not polls_telemetry and repeater_config.get(
+                    CONF_REPEATER_NEIGHBORS_ENABLED, False
+                ):
                     await self._fetch_repeater_neighbors(contact, repeater_name, pubkey_prefix)
 
-                # Trigger state updates for any entities listening for this repeater
-                self.async_set_updated_data(self.data)
-
-                # Schedule next update based on configured interval
-                update_interval = repeater_config.get(CONF_REPEATER_UPDATE_INTERVAL, DEFAULT_REPEATER_UPDATE_INTERVAL)
-                next_update_time = self._current_time() + update_interval
-                self._next_repeater_update_times[pubkey_prefix] = next_update_time
+                self.async_update_listeners()
+                self._next_repeater_update_times[pubkey_prefix] = (
+                    self._current_time() + update_interval
+                )
 
         except Exception as ex:
             self.logger.warning(f"Exception updating repeater {repeater_name}: {ex}")
-            # Increment failure count and apply backoff
-            new_failure_count = self._repeater_consecutive_failures.get(pubkey_prefix, 0) + 1
-            self._repeater_consecutive_failures[pubkey_prefix] = new_failure_count
-            self._increment_failure(pubkey_prefix)
-            update_interval = repeater_config.get(CONF_REPEATER_UPDATE_INTERVAL, DEFAULT_REPEATER_UPDATE_INTERVAL)
-            self._apply_repeater_backoff(pubkey_prefix, new_failure_count, update_interval)
+            await self._record_node_failure(
+                pubkey_prefix,
+                self._repeater_consecutive_failures.get(pubkey_prefix, 0) + 1,
+                update_interval,
+                "repeater",
+                lane=lane,
+            )
         finally:
-            # Remove this task from active tasks
-            if pubkey_prefix in self._active_repeater_tasks:
-                self._active_repeater_tasks.pop(pubkey_prefix)
+            self._active_repeater_tasks.pop(pubkey_prefix, None)
+            self._save_traffic_state()
             await asyncio.sleep(1)  # Small delay to avoid tight loops
 
-    def _apply_backoff(self, pubkey_prefix: str, failure_count: int, update_interval: int, update_type: str = "repeater") -> None:
-        """Apply exponential backoff delay for failed updates.
-        
-        Uses dynamic base interval to ensure max 5 retries within the refresh window.
-        Resets failure count after MAX_RETRY_ATTEMPTS to start fresh.
-        
-        Args:
-            pubkey_prefix: The node's public key prefix
-            failure_count: Number of consecutive failures
-            update_interval: The configured update interval to cap the backoff at
-            update_type: Type of update ("repeater" or "telemetry")
+    async def _record_node_failure(
+        self,
+        pubkey_prefix: str,
+        failures: int,
+        update_interval: int,
+        update_type: str,
+        *,
+        node_config: dict | None = None,
+        contact: Any = None,
+        has_path: bool = False,
+        lane: Lane = LANE_FLOOD,
+    ) -> None:
+        """Book one failed poll: counter, reliability stat, path reset, backoff.
+
+        ``node_config`` is passed only where a failure can justify rediscovering
+        the node's path; the policy decides whether this failure does. ``lane``
+        is the lane the failed attempt spent from: a node still on a known route
+        retries on the short spacing, one whose next attempt will flood pays the
+        long backoff. A reset whose route is rediscovered at once skips the
+        backoff and polls again on the next tick.
         """
-        # Calculate base interval to fit 5 retries within refresh window
-        # Sum of geometric series: base * (2^5 - 1) / (2 - 1) = base * 31
-        # We want this to be roughly half the refresh interval for safety
-        base_interval = max(1, update_interval // (31 * 2))
-        
-        backoff_delay = min(base_interval * (REPEATER_BACKOFF_BASE ** failure_count), update_interval)
-        next_update_time = self._current_time() + backoff_delay
-        
+        counters = (
+            self._telemetry_consecutive_failures
+            if update_type == "telemetry"
+            else self._repeater_consecutive_failures
+        )
+        counters[pubkey_prefix] = failures
+        if update_type != "telemetry":
+            self._polls_since_answer[pubkey_prefix] = (
+                self._polls_since_answer.get(pubkey_prefix, 0) + 1
+            )
+        self._increment_failure(pubkey_prefix)
+        routed = lane == LANE_DIRECT
+        if node_config is not None and should_reset_path(
+            self._traffic_policy, failures, has_path, self._path_reset_disabled(node_config)
+        ):
+            if await self._reset_node_path(contact, node_config):
+                if await self._heal_path(contact, node_config):
+                    counters[pubkey_prefix] = 0
+                    self._set_next_due(pubkey_prefix, update_type, self._current_time())
+                    return
+                routed = False  # the route is gone, so the next attempt floods
+        self._apply_backoff(pubkey_prefix, failures, update_interval, update_type, routed=routed)
+
+    async def _heal_path(self, contact: Any, node_config: dict) -> bool:
+        """Rediscover a node's route right after a reset instead of waiting out a backoff.
+
+        Governed only. The burst costs one flood credit however many discoveries
+        it sends, and stops at the first route the node returns.
+        """
+        if not heals_path(self._traffic_policy) or not self._rate_limiter.try_consume(
+            LANE_FLOOD, scheduled=True
+        ):
+            return False
+        prefix = node_config.get("pubkey_prefix", "")
+        name = node_config.get("name", prefix)
+        for attempt in range(1, PATH_HEAL_ATTEMPTS + 1):
+            try:
+                _sent, answer = await self.api.path_discovery(
+                    contact, min_timeout=15.0, max_timeout=30.0
+                )
+            except RadioUnavailable:
+                return False
+            except Exception as ex:
+                self.logger.debug(f"Path discovery to {name} failed: {ex}")
+                continue
+            path = (answer.payload or {}) if answer else {}
+            if path.get("out_path_len", -1) < 0:
+                continue
+            # Mirror the route into the cached contact the way the SDK's own
+            # reset_path clears it, so the next poll is classified as routed.
+            contact["out_path_len"] = path["out_path_len"]
+            contact["out_path"] = path.get("out_path", "")
+            contact["out_path_hash_mode"] = {1: 0, 2: 1, 4: 2}.get(
+                path.get("out_path_hash_len", 1), 0
+            )
+            self.api.mark_contacts_dirty()
+            self._path_reset_pending.discard(prefix)
+            self.logger.info(
+                f"Rediscovered path to {name} on attempt {attempt}: "
+                f"{path['out_path_len']} hops"
+            )
+            return True
+        self.logger.info(f"No route to {name} after {PATH_HEAL_ATTEMPTS} path discoveries")
+        return False
+
+    def _set_next_due(self, pubkey_prefix: str, update_type: str, when: int) -> None:
+        """Record when a node's next status or telemetry attempt falls due."""
         if update_type == "telemetry":
-            self._next_telemetry_update_times[pubkey_prefix] = next_update_time
+            self._next_telemetry_update_times[pubkey_prefix] = when
         else:
-            self._next_repeater_update_times[pubkey_prefix] = next_update_time
-        
+            self._next_repeater_update_times[pubkey_prefix] = when
+
+    def _defer_node(
+        self,
+        pubkey_prefix: str,
+        node_name: str,
+        lane: Lane,
+        update_type: str,
+        cost: float = 1.0,
+    ) -> None:
+        """Push a node's next attempt to the moment its lane can pay for it.
+
+        The decision is announced at INFO once per node per lane per
+        ``DEFER_LOG_INTERVAL``, so a mesh short of credit says so without
+        filling the log on every tick.
+        """
+        now = self._current_time()
+        until = now + int(self._rate_limiter.next_eligible(lane, cost, scheduled=True))
+        self._set_next_due(pubkey_prefix, update_type, until)
+        self._deferred_nodes[(pubkey_prefix, update_type)] = {
+            "name": node_name,
+            "lane": lane,
+            "until": until,
+        }
+        if now - self._last_defer_log.get((pubkey_prefix, lane), 0) >= DEFER_LOG_INTERVAL:
+            self._last_defer_log[(pubkey_prefix, lane)] = now
+            _LOGGER.info(
+                "Deferring %s for %s (%s lane empty, next at %s)",
+                update_type, node_name, lane, iso_timestamp(until),
+            )
+
+    def _begin_attempt(self, pubkey_prefix: str, update_type: str) -> None:
+        """Clear the deferral and the post-reset flag once the lane has paid."""
+        self._deferred_nodes.pop((pubkey_prefix, update_type), None)
+        self._path_reset_pending.discard(pubkey_prefix)
+
+    def _apply_backoff(
+        self,
+        pubkey_prefix: str,
+        failure_count: int,
+        update_interval: int,
+        update_type: str = "repeater",
+        *,
+        routed: bool = False,
+    ) -> None:
+        """Delay a failing node's next attempt by the policy's backoff."""
+        delay = backoff_delay(self._traffic_policy, failure_count, update_interval, routed=routed)
+        self._set_next_due(pubkey_prefix, update_type, self._current_time() + delay)
         self.logger.debug(f"Applied backoff for {update_type} {pubkey_prefix}: "
                          f"failure_count={failure_count}, "
-                         f"base_interval={base_interval}s, "
-                         f"delay={backoff_delay}s, "
+                         f"policy={self._traffic_policy}, "
+                         f"delay={delay}s, "
                          f"interval_cap={update_interval}s")
 
-    def _apply_repeater_backoff(self, pubkey_prefix: str, failure_count: int, update_interval: int) -> None:
-        """Apply exponential backoff delay for failed repeater updates."""
-        self._apply_backoff(pubkey_prefix, failure_count, update_interval, "repeater")
-
     async def _update_node_telemetry(self, contact, node_config: dict):
-        """Update telemetry for a node (repeater or client).
-        
-        This is a separate method that can be used by both repeater and client update logic.
-        Assumes repeater login has already been handled by status update logic.
+        """Request telemetry from a tracked node.
+
+        Repeater login, when one is needed, has already been handled by the
+        status loop.
         """
-        # Extract values from node_config
         pubkey_prefix = node_config.get("pubkey_prefix")
         node_name = node_config.get("name")
-        
-        # Validate required fields
         if not pubkey_prefix or not node_name:
             self.logger.warning(f"Node config missing required fields - pubkey_prefix: {pubkey_prefix}, name: {node_name}")
             return
-            
-        # Handle different field names for update_interval between repeaters and clients
-        update_interval = (node_config.get(CONF_REPEATER_UPDATE_INTERVAL) or 
-                          node_config.get(CONF_CLIENT_UPDATE_INTERVAL, DEFAULT_CLIENT_UPDATE_INTERVAL))
-        
-        # Get current failure count
-        failure_count = self._telemetry_consecutive_failures.get(pubkey_prefix, 0)
 
-        # add a random delay to avoid all updating at the same time
-        # 0-30 seconds random delay
-        random_delay = random.uniform(0, MAX_RANDOM_DELAY)
-        await asyncio.sleep(random_delay)
-        
+        # Repeaters and clients name their interval differently
+        update_interval = self._effective_update_interval(
+            node_config.get(CONF_REPEATER_UPDATE_INTERVAL)
+            or node_config.get(CONF_CLIENT_UPDATE_INTERVAL, DEFAULT_CLIENT_UPDATE_INTERVAL)
+        )
+
+        failure_count = self._telemetry_consecutive_failures.get(pubkey_prefix, 0)
+        has_path = bool(contact) and contact.get("out_path_len", -1) > -1
+        lane = classify_lane(
+            OP_TELEMETRY, contact, path_reset=pubkey_prefix in self._path_reset_pending
+        )
+        cost = request_cost(lane, contact)
+
+        await asyncio.sleep(random.uniform(0, MAX_RANDOM_DELAY))
+
         try:
             self.logger.debug(f"Sending telemetry request to node: {node_name} ({pubkey_prefix})")
 
-            # Check rate limiter before making mesh request
-            if not self._rate_limiter.try_consume(1):
+            if not self._rate_limiter.try_consume(lane, cost, scheduled=True):
                 self.logger.debug(f"Rate limited: skipping telemetry request to {node_name}")
-                new_failure_count = failure_count + 1
-                self._telemetry_consecutive_failures[pubkey_prefix] = new_failure_count
-                self._increment_failure(pubkey_prefix)
-                self._apply_backoff(pubkey_prefix, new_failure_count, update_interval, "telemetry")
+                if denial_counts_as_failure(self._traffic_policy):
+                    await self._record_node_failure(
+                        pubkey_prefix, failure_count + 1, update_interval, "telemetry"
+                    )
+                else:
+                    self._defer_node(pubkey_prefix, node_name, lane, OP_TELEMETRY, cost)
                 return
 
-            telemetry_result = await self.api.mesh_core.commands.req_telemetry_sync(contact)
-            
+            self._begin_attempt(pubkey_prefix, OP_TELEMETRY)
+            telemetry_event = await self.api.req_telemetry(contact)
+            telemetry_result = telemetry_event.payload.get("lpp") if telemetry_event else None
+
             if telemetry_result:
                 self.logger.debug(f"Telemetry response received from {node_name}: {telemetry_result}")
-                # Reset failure count on success
                 self._telemetry_consecutive_failures[pubkey_prefix] = 0
                 self._increment_success(pubkey_prefix)
-                # Schedule next telemetry update
-                next_telemetry_time = self._current_time() + update_interval
-                self._next_telemetry_update_times[pubkey_prefix] = next_telemetry_time
+                self._next_telemetry_update_times[pubkey_prefix] = (
+                    self._current_time() + update_interval
+                )
             else:
                 self.logger.debug(f"No telemetry response received from {node_name}")
-                # Increment failure count and apply backoff
-                new_failure_count = failure_count + 1
-                self._telemetry_consecutive_failures[pubkey_prefix] = new_failure_count
-                self._increment_failure(pubkey_prefix)
-                
-                # Reset path after configured failures if there's an established path
-                if new_failure_count >= MAX_FAILURES_BEFORE_PATH_RESET and contact and contact.get("out_path_len", -1) > -1:
-                    await self._reset_node_path(contact, node_config)
-                
-                self._apply_backoff(pubkey_prefix, new_failure_count, update_interval, "telemetry")
-                
+                await self._record_node_failure(
+                    pubkey_prefix, failure_count + 1, update_interval, "telemetry",
+                    node_config=node_config, contact=contact, has_path=has_path, lane=lane,
+                )
+
         except Exception as ex:
             self.logger.warning(f"Exception requesting telemetry from node {node_name}: {ex}")
-            # Increment failure count and apply backoff
-            new_failure_count = failure_count + 1
-            self._telemetry_consecutive_failures[pubkey_prefix] = new_failure_count
-            self._increment_failure(pubkey_prefix)
-            
-            # Reset path after configured failures if there's an established path
-            if new_failure_count >= MAX_FAILURES_BEFORE_PATH_RESET and contact and contact.get("out_path_len", -1) > -1:
-                await self._reset_node_path(contact, node_config)
-            
-            self._apply_backoff(pubkey_prefix, new_failure_count, update_interval, "telemetry")
+            await self._record_node_failure(
+                pubkey_prefix, failure_count + 1, update_interval, "telemetry",
+                node_config=node_config, contact=contact, has_path=has_path, lane=lane,
+            )
         finally:
-            # Remove this task from active telemetry tasks
-            if pubkey_prefix in self._active_telemetry_tasks:
-                self._active_telemetry_tasks.pop(pubkey_prefix)
+            self._active_telemetry_tasks.pop(pubkey_prefix, None)
+            self._save_traffic_state()
             await asyncio.sleep(1)  # Small delay to avoid tight loops
 
     @property
     def consume_incoming_messages(self) -> bool:
         """Whether HA may drain the Companion chat queue."""
-        return self.config_entry.data.get(CONF_CONSUME_INCOMING_MESSAGES, True)
+        return get_conf(self.config_entry, CONF_CONSUME_INCOMING_MESSAGES, True)
 
-    async def async_flush_messages(self) -> Dict[str, Any]:
+    async def async_flush_messages(self) -> dict[str, Any]:
         """Immediately flush pending messages from the device queue.
 
         Called by the MESSAGES_WAITING event handler for instant message
@@ -1529,7 +2258,7 @@ class MeshCoreDataUpdateCoordinator(DataUpdateCoordinator):
         async with self._message_lock:
             try:
                 while self.consume_incoming_messages:
-                    result = await self.api.mesh_core.commands.get_msg()
+                    result = await self.api.exchange("get_msg")
                     if result.type == EventType.NO_MORE_MSGS:
                         break
                     elif result.type == EventType.ERROR:
@@ -1543,113 +2272,104 @@ class MeshCoreDataUpdateCoordinator(DataUpdateCoordinator):
             except Exception as ex:
                 _LOGGER.error("Error in async_flush_messages: %s", ex)
 
-    async def _async_update_data(self) -> Dict[str, Any]:
-        """Trigger commands that will generate events on schedule.
-        
-        In the event-driven architecture, this method:
-        1. Ensures we're connected to the device
-        2. Triggers commands based on scheduled intervals
-        3. Maintains shared data like contacts list
-        
-        The actual state updates happen through event subscriptions in the entities.
+    def _publish_device_info(self) -> None:
+        """Write the companion's firmware and model to its registered device.
+
+        Entities hand device_info to the registry only when they are added, so
+        a device registered before the device query answered would keep the
+        placeholders until some later entity was added to it.
         """
-        # Initialize result with previous data
+        registry = dr.async_get(self.hass)
+        entry_id = self.config_entry.entry_id
+        device = find_device(self.hass, entry_id, entry_id)
+        if device is not None:
+            registry.async_update_device(
+                device.id,
+                sw_version=self.device_info["sw_version"],
+                model=self.device_info["model"],
+            )
+
+    async def _async_update_data(self) -> dict[str, Any]:
+        """Fire the scheduled commands whose events drive the entities.
+
+        Entities update from event subscriptions, not from what this returns;
+        the tick only maintains the shared contact list and decides which
+        commands are due.
+        """
         result_data = dict(self.data) if self.data else {
-            "name": "MeshCore Node", 
+            "name": "MeshCore Node",
             "contacts": []
         }
-        # Check and update repeaters that need updating
         current_time = self._current_time()
         _LOGGER.debug("Starting data update...")
-        
         _LOGGER.debug(f"Timings:"
                       f"Now: {current_time}, "
                       f"Next: {self._next_repeater_update_times}, "
                       f"Failures: {self._repeater_consecutive_failures}")
-        
-    
-        # Reconnect if needed
+
+        # The session owns recovery; a tick during an outage simply fails.
         if not self.api.connected:
-            self.logger.info("Connecting to device... (init)")
-            await self.api.disconnect()
-            # Reset initialization flags
-            self._device_info_initialized = False
-            connection_success = await self.api.connect()
-            if not connection_success:
-                self.logger.error("Failed to connect to MeshCore device")
-                raise UpdateFailed("Failed to connect to MeshCore device")
-        
-        # Always get battery status
-        await self.api.mesh_core.commands.get_bat()
-        
-        # Initialize manual contact mode on first run
+            raise UpdateFailed("Device not connected")
+
+        await self.api.exchange("get_bat")
+
+        # Manual-add mode is persisted by the firmware, so one send per connect
+        # is enough. Nothing else may be gated behind it: the discovered FIFO
+        # is loaded once at setup, before any advert can arrive.
         if not self._manual_mode_initialized:
+            self._manual_mode_initialized = True
             try:
                 self.logger.info("Setting manual contact mode...")
-                result = await self.api.mesh_core.commands.set_manual_add_contacts(True)
+                result = await self.api.exchange("set_manual_add_contacts", True)
                 if result and result.type != EventType.ERROR:
                     self.logger.info("Manual contact mode enabled")
-                    self._manual_mode_initialized = True
-
-                    # Load discovered contacts from storage
-                    stored_contacts = await self._store.async_load()
-                    if stored_contacts:
-                        self._discovered_contacts = stored_contacts
-                        self.logger.info(f"Loaded {len(stored_contacts)} discovered contacts from storage")
+                elif result and (result.payload or {}).get("code_string") == "ERR_CODE_UNSUPPORTED_CMD":
+                    self.logger.info("Manual contact mode is not supported by this node")
                 else:
                     self.logger.error(f"Failed to set manual contact mode: {result}")
             except Exception as ex:
                 self.logger.error(f"Error setting manual contact mode: {ex}")
 
-        # Fetch device info if we don't have it yet or don't have complete info
         if not self._device_info_initialized:
             try:
                 self.logger.info("Fetching device info...")
-                device_query_result = await self.api.mesh_core.commands.send_device_query()
+                device_query_result = await self.api.exchange("send_device_query")
                 if device_query_result.type is EventType.DEVICE_INFO:
                     self._firmware_version = device_query_result.payload.get("ver")
                     self._hardware_model = device_query_result.payload.get("model")
-                    self._max_channels = device_query_result.payload.get("max_channels", 4)  # Default to 4 if not provided
+                    self._max_channels = device_query_result.payload.get("max_channels", 4)
 
                     if self._firmware_version:
                         self.device_info["sw_version"] = self._firmware_version
                     if self._hardware_model:
                         self.device_info["model"] = self._hardware_model
+                    self._publish_device_info()
 
                     self.logger.info(f"Device info updated - Firmware: {self._firmware_version}, Model: {self._hardware_model}, Max Channels: {self._max_channels}")
                     self._device_info_initialized = True
-
-                    # Set up CHANNEL_INFO event listener
                     self._setup_channel_info_listener()
-
-                    # Fetch channel info for all channels
+                    self._setup_advert_path_listener()
                     await self.fetch_all_channel_info()
-
                     self.async_update_listeners()
             except Exception as ex:
                 self.logger.error(f"Error fetching device info: {ex}")
         
-        # Sync contacts if dirty (uses SDK's internal dirty flag)
-        try:
-            contacts_changed = await self.api.mesh_core.ensure_contacts(follow=True)
-            if contacts_changed:
-                self.logger.info("Contacts synced from node")
-                self._contacts = {}
-                for contact in self.api.mesh_core.contacts.values():
-                    public_key = contact.get("public_key")
-                    if public_key:
-                        prefix = public_key[:12]
-                        self._contacts[prefix] = contact
-        except Exception as ex:
-            self.logger.error(f"Error syncing contacts: {ex}")
+        await self._sync_contacts(current_time)
+        self.async_finish_deferred_teardowns()
 
-        # Store combined contacts (added + discovered) in result data
         result_data["contacts"] = self.get_all_contacts()
 
-        # Auto-cleanup stale discovered contacts (once per day)
-        if self._auto_cleanup_stale_contacts and self._stale_contact_days > 0:
+        # Wait for the node's contact table: until it has been read, an added
+        # contact cannot be told from a discovered one, and the cleanup's
+        # orphan sweep would take added contacts' sensors with it. The daily
+        # timer starts only once the cleanup has actually run.
+        if (
+            self._auto_cleanup_stale_contacts
+            and self._stale_contact_days > 0
+            and self._contact_table_known()
+        ):
             now_ts = time.time()
-            if now_ts - self._last_stale_cleanup >= 86400:  # 24 hours
+            if now_ts - self._last_stale_cleanup >= DAILY_CLEANUP_INTERVAL:
                 self._last_stale_cleanup = now_ts
                 removed = await self._cleanup_stale_discovered_contacts(
                     self._stale_contact_days
@@ -1660,23 +2380,17 @@ class MeshCoreDataUpdateCoordinator(DataUpdateCoordinator):
                         "(older than %d days)",
                         removed, self._stale_contact_days,
                     )
-                    # Refresh contacts in result_data after cleanup
                     result_data["contacts"] = self.get_all_contacts()
 
-        # Check for self telemetry updates if enabled
         if self._self_telemetry_enabled:
             if current_time - self._last_self_telemetry_update >= self._self_telemetry_interval:
                 self.logger.debug(f"Getting self telemetry (interval: {self._self_telemetry_interval}s)")
-                # The interval gates *attempts*, not successes. Recording the
-                # attempt before it runs keeps a failing node on the configured
-                # cadence; advancing this only in the success branch left the
-                # gate permanently open against a node that cannot answer, so a
-                # 300 s setting collapsed to the coordinator tick and re-sent a
-                # request that could never succeed (~17k ERROR lines a day at a
-                # 5 s tick).
+                # The interval gates *attempts*: advancing it only on success
+                # left the gate open against a node that can never answer, and
+                # a 300 s setting collapsed to the coordinator tick.
                 self._last_self_telemetry_update = current_time
                 try:
-                    telemetry_result = await self.api.mesh_core.commands.get_self_telemetry()
+                    telemetry_result = await self.api.exchange("get_self_telemetry")
                     if telemetry_result.type == EventType.TELEMETRY_RESPONSE:
                         self.logger.debug(f"Self telemetry received: {telemetry_result.payload}")
                         self._self_telemetry_error_reported = False
@@ -1690,29 +2404,25 @@ class MeshCoreDataUpdateCoordinator(DataUpdateCoordinator):
             else:
                 self.logger.debug(f"Skipping self telemetry (next in {self._self_telemetry_interval - (current_time - self._last_self_telemetry_update):.1f}s)")
 
-        # Check for self diagnostics updates if enabled.
-        # These are LOCAL-transport queries to the attached radio (a 2-byte
-        # GET_STATS opcode frame, no destination contact) — they add no mesh
-        # traffic and consume no airtime/duty-cycle. The SDK dispatches
-        # STATS_CORE/RADIO/PACKETS events that the diagnostic sensor entities
-        # subscribe to, so no return-value handling is needed here.
+        # Local GET_STATS frames: no mesh traffic, no airtime. The SDK
+        # dispatches STATS_CORE/RADIO/PACKETS to the diagnostic sensors, so
+        # there is nothing to do with the return values here.
         if self._self_diagnostics_enabled:
             if current_time - self._last_self_diagnostics_update >= self._self_diagnostics_interval:
                 self.logger.debug(f"Getting self diagnostics (interval: {self._self_diagnostics_interval}s)")
                 try:
-                    await self.api.mesh_core.commands.get_stats_core()
-                    await self.api.mesh_core.commands.get_stats_radio()
-                    await self.api.mesh_core.commands.get_stats_packets()
+                    await self.api.exchange("get_stats_core")
+                    await self.api.exchange("get_stats_radio")
+                    await self.api.exchange("get_stats_packets")
                     self._last_self_diagnostics_update = current_time
                 except Exception as ex:
                     self.logger.debug(f"Exception getting self diagnostics: {ex}")
             else:
                 self.logger.debug(f"Skipping self diagnostics (next in {self._self_diagnostics_interval - (current_time - self._last_self_diagnostics_update):.1f}s)")
 
-        # --- Message handling ---
-        # On first cycle: drain any messages queued while disconnected.
-        # After that: only poll if no message activity in MSG_SAFETY_NET_INTERVAL.
-        # Normal message delivery is event-driven via MESSAGES_WAITING -> async_flush_messages().
+        # Delivery is event-driven (MESSAGES_WAITING -> async_flush_messages).
+        # The first cycle drains whatever queued while disconnected; after that
+        # this only polls once MSG_SAFETY_NET_INTERVAL passes with no activity.
         current_time_mono = time.time()
         should_poll = (
             not self._initial_drain_done
@@ -1723,7 +2433,7 @@ class MeshCoreDataUpdateCoordinator(DataUpdateCoordinator):
             async with self._message_lock:
                 try:
                     while self.consume_incoming_messages:
-                        result = await self.api.mesh_core.commands.get_msg()
+                        result = await self.api.exchange("get_msg")
                         if result.type == EventType.NO_MORE_MSGS:
                             _LOGGER.debug("No messages in device queue")
                             break
@@ -1740,153 +2450,136 @@ class MeshCoreDataUpdateCoordinator(DataUpdateCoordinator):
                     self._initial_drain_done = True
                     _LOGGER.info("Initial message drain complete")
 
-            # Update activity timestamp even if queue was empty,
-            # so we don't re-poll until another MSG_SAFETY_NET_INTERVAL elapses.
+            # Stamped even on an empty queue, so the next poll waits a full
+            # MSG_SAFETY_NET_INTERVAL.
             self._last_msg_activity = current_time_mono
 
-        for repeater_config in self._tracked_repeaters:
-            if not repeater_config.get('name') or not repeater_config.get('pubkey_prefix'):
-                _LOGGER.warning(f"Repeater config missing name or pubkey_prefix: {repeater_config}")
-                continue
+        # One pass per node loop, in the order they have always run:
+        # (key, configs, kind, tasks, due times, enabled key, warn on a bad
+        # config, skip auto-disabled nodes, may auto-disable, messages) where
+        # messages is (task name, busy, failed, starting, contact missing).
+        node_loops = (
+            ("status", self._tracked_repeaters, NODE_REPEATER,
+             self._active_repeater_tasks, self._next_repeater_update_times,
+             None, True, True, auto_disable_applies(self._traffic_policy, NODE_REPEATER),
+             ("update_repeater_{name}",
+              "Update task for repeater %s still running, skipping",
+              "Repeater update task for %s failed with exception: %s",
+              "Starting repeater update task for %s",
+              None)),
+            ("repeater_telemetry", self._tracked_repeaters, NODE_REPEATER,
+             self._active_telemetry_tasks, self._next_telemetry_update_times,
+             CONF_REPEATER_TELEMETRY_ENABLED, False,
+             auto_disable_applies(self._traffic_policy, NODE_REPEATER, telemetry=True), False,
+             ("telemetry_{name}",
+              "Telemetry task for %s still running, skipping",
+              "Telemetry update task for %s failed with exception: %s",
+              "Starting telemetry update task for %s",
+              "Could not find contact for telemetry request: %s")),
+            ("client_telemetry", self._tracked_clients, NODE_CLIENT,
+             self._active_telemetry_tasks, self._next_telemetry_update_times,
+             None, True, True,
+             auto_disable_applies(self._traffic_policy, NODE_CLIENT, telemetry=True),
+             ("client_telemetry_{name}",
+              "Client telemetry task for %s still running, skipping",
+              "Client telemetry update task for %s failed with exception: %s",
+              "Starting telemetry update task for client %s",
+              "Could not find contact for client telemetry request: %s")),
+        )
 
-            pubkey_prefix = repeater_config.get("pubkey_prefix")
-            repeater_name = repeater_config.get("name")
+        for (
+            key, configs, kind, tasks, due, enabled_key, warn_missing,
+            skip_auto_disabled, may_auto_disable, messages,
+        ) in node_loops:
+            task_name, busy_msg, failed_msg, start_msg, no_contact_msg = messages
+            if key == "repeater_telemetry":
+                _LOGGER.debug("Checking telemetry for tracked repeaters: %s", due)
+            elif key == "client_telemetry":
+                _LOGGER.debug("Checking telemetry for tracked clients")
 
-            # Check if device is disabled (either in config or auto-disabled)
-            if repeater_config.get(CONF_DEVICE_DISABLED, False) or pubkey_prefix in self._auto_disabled_devices:
-                continue
+            for node_config in configs:
+                pubkey_prefix = node_config.get("pubkey_prefix")
+                node_name = node_config.get("name")
+                if not node_name or not pubkey_prefix:
+                    if warn_missing:
+                        _LOGGER.warning(
+                            f"{kind.capitalize()} config missing name or "
+                            f"pubkey_prefix: {node_config}"
+                        )
+                    continue
+                if node_config.get(CONF_DEVICE_DISABLED, False):
+                    continue
+                if enabled_key is not None and not node_config.get(enabled_key, False):
+                    continue
+                if skip_auto_disabled and pubkey_prefix in self._auto_disabled_devices:
+                    continue
 
-            # Check if repeater has had no successful requests in AUTO_DISABLE_HOURS
-            # Use last success time, or coordinator start time if never succeeded
-            last_success_time = self._last_successful_request.get(pubkey_prefix, self._coordinator_start_time)
-            hours_since_success = (current_time - last_success_time) / 3600  # Convert to hours
+                if may_auto_disable:
+                    active_since = max(
+                        self._last_successful_request.get(
+                            pubkey_prefix, self._coordinator_start_time
+                        ),
+                        self._resumed_at.get(pubkey_prefix, 0),
+                    )
+                    idle_hours = (current_time - active_since) / 3600
+                    if idle_hours >= AUTO_DISABLE_HOURS:
+                        # Governed persists the set, so a restart does not bring it back.
+                        resume = (
+                            "Edit the node or wait for its next advert to resume."
+                            if self._traffic_policy == POLICY_GOVERNED
+                            else "This will reset on restart."
+                        )
+                        _LOGGER.warning(
+                            f"{kind.capitalize()} {node_name} has had no successful requests "
+                            f"in {idle_hours:.1f} hours. Automatically disabling to reduce "
+                            f"network traffic. {resume}"
+                        )
+                        self._auto_disabled_devices.add(pubkey_prefix)
+                        self._save_traffic_state()
+                        continue
 
-            if hours_since_success >= AUTO_DISABLE_HOURS:
-                _LOGGER.warning(
-                    f"Repeater {repeater_name} has had no successful requests in {hours_since_success:.1f} hours. "
-                    f"Automatically disabling to reduce network traffic. This will reset on restart."
+                task = tasks.get(pubkey_prefix)
+                if task is not None:
+                    if not task.done():
+                        _LOGGER.debug(busy_msg, node_name)
+                        continue
+                    tasks.pop(pubkey_prefix)
+                    if task.exception():
+                        _LOGGER.error(failed_msg, node_name, task.exception())
+
+                if current_time < due.get(pubkey_prefix, 0):
+                    continue
+
+                contact = None
+                if key != "status":
+                    contact = self.api.contact_by_prefix(pubkey_prefix)
+                    if not contact:
+                        # An offline client can be missing for days: warn once and
+                        # retry on the node's own interval, not on every tick.
+                        if pubkey_prefix not in self._missing_contacts_logged:
+                            self._missing_contacts_logged.add(pubkey_prefix)
+                            _LOGGER.warning(no_contact_msg, pubkey_prefix)
+                        due[pubkey_prefix] = current_time + self.get_device_update_interval(
+                            pubkey_prefix
+                        )
+                        continue
+                    self._missing_contacts_logged.discard(pubkey_prefix)
+                    if key == "repeater_telemetry" and contact.get("type") == NodeType.SENSOR:
+                        continue  # the status loop already polls its telemetry
+
+                _LOGGER.debug(start_msg, node_name)
+                tasks[pubkey_prefix] = self.config_entry.async_create_background_task(
+                    self.hass,
+                    self._update_repeater(node_config)
+                    if contact is None
+                    else self._update_node_telemetry(contact, node_config),
+                    task_name.format(name=node_name),
+                    eager_start=False,
                 )
-                # Add to auto-disabled set (will reset on restart)
-                self._auto_disabled_devices.add(pubkey_prefix)
-                continue
 
-            # Clean c completed or failed tasks
-            if pubkey_prefix in self._active_repeater_tasks:
-                task = self._active_repeater_tasks[pubkey_prefix]
-                if task.done():
-                    # Remove completed task
-                    self._active_repeater_tasks.pop(pubkey_prefix)
-                    # Handle exceptions
-                    if task.exception():
-                        _LOGGER.error(f"Repeater update task for {repeater_name} failed with exception: {task.exception()}")
-                else:
-                    # Task is still running, skip this repeater
-                    _LOGGER.debug(f"Update task for repeater {repeater_name} still running, skipping")
-                    continue
-                
-            # Check if it's time to update this repeater
-            next_update_time = self._next_repeater_update_times.get(pubkey_prefix, 0)
-            if current_time >= next_update_time:
-                _LOGGER.debug(f"Starting repeater update task for {repeater_name}")
-                
-                # Create and start a new task for this repeater
-                update_task = asyncio.create_task(self._update_repeater(repeater_config))
-                self._active_repeater_tasks[pubkey_prefix] = update_task
-                
-                # Set a name for the task for better debugging
-                update_task.set_name(f"update_repeater_{repeater_name}")
-
-        # Check and update telemetry for nodes that have it enabled
-        _LOGGER.debug("Checking telemetry for tracked repeaters: %s", self._next_telemetry_update_times)
-        for repeater_config in self._tracked_repeaters:
-            if not repeater_config.get('name') or not repeater_config.get('pubkey_prefix'):
-                continue
-
-            if repeater_config.get(CONF_DEVICE_DISABLED, False):
-                continue
-
-            telemetry_enabled = repeater_config.get(CONF_REPEATER_TELEMETRY_ENABLED, False)
-            if not telemetry_enabled:
-                continue
-
-            pubkey_prefix = repeater_config.get("pubkey_prefix")
-            repeater_name = repeater_config.get("name")
-            
-            # Clean up completed telemetry tasks
-            if pubkey_prefix in self._active_telemetry_tasks:
-                task = self._active_telemetry_tasks[pubkey_prefix]
-                if task.done():
-                    self._active_telemetry_tasks.pop(pubkey_prefix)
-                    if task.exception():
-                        _LOGGER.error(f"Telemetry update task for {repeater_name} failed with exception: {task.exception()}")
-                else:
-                    # Task is still running, skip this node
-                    _LOGGER.debug(f"Telemetry task for {repeater_name} still running, skipping")
-                    continue
-            
-            # Check if it's time to update telemetry for this node
-            next_telemetry_time = self._next_telemetry_update_times.get(pubkey_prefix, 0)
-            if current_time >= next_telemetry_time:
-                # Find the contact for this node
-                contact = self.api.mesh_core.get_contact_by_key_prefix(pubkey_prefix)
-                if contact:
-                    _LOGGER.debug(f"Starting telemetry update task for {repeater_name}")
-                    
-                    # Use same interval as repeater update for telemetry
-                    update_interval = repeater_config.get(CONF_REPEATER_UPDATE_INTERVAL, DEFAULT_REPEATER_UPDATE_INTERVAL)
-                    
-                    # Create and start telemetry task
-                    telemetry_task = asyncio.create_task(
-                        self._update_node_telemetry(contact, repeater_config)
-                    )
-                    self._active_telemetry_tasks[pubkey_prefix] = telemetry_task
-                    telemetry_task.set_name(f"telemetry_{repeater_name}")
-                else:
-                    _LOGGER.warning(f"Could not find contact for telemetry request: {pubkey_prefix}")
-        
-        _LOGGER.debug("Checking telemetry for tracked clients")
-        for client_config in self._tracked_clients:
-            if not client_config.get('name') or not client_config.get('pubkey_prefix'):
-                _LOGGER.warning(f"Client config missing name or pubkey_prefix: {client_config}")
-                continue
-
-            pubkey_prefix = client_config.get("pubkey_prefix")
-            client_name = client_config.get("name")
-
-            # Check if device is disabled (either in config or auto-disabled)
-            if client_config.get(CONF_DEVICE_DISABLED, False) or pubkey_prefix in self._auto_disabled_devices:
-                continue
-            
-            if pubkey_prefix in self._active_telemetry_tasks:
-                task = self._active_telemetry_tasks[pubkey_prefix]
-                if task.done():
-                    self._active_telemetry_tasks.pop(pubkey_prefix)
-                    if task.exception():
-                        _LOGGER.error(f"Client telemetry update task for {client_name} failed with exception: {task.exception()}")
-                else:
-                    _LOGGER.debug(f"Client telemetry task for {client_name} still running, skipping")
-                    continue
-            
-            next_telemetry_time = self._next_telemetry_update_times.get(pubkey_prefix, 0)
-            if current_time >= next_telemetry_time:
-                contact = self.api.mesh_core.get_contact_by_key_prefix(pubkey_prefix)
-                if contact:
-                    _LOGGER.debug(f"Starting telemetry update task for client {client_name}")
-                    
-                    update_interval = client_config.get(CONF_CLIENT_UPDATE_INTERVAL, DEFAULT_CLIENT_UPDATE_INTERVAL)
-                    
-                    telemetry_task = asyncio.create_task(
-                        self._update_node_telemetry(contact, client_config)
-                    )
-                    self._active_telemetry_tasks[pubkey_prefix] = telemetry_task
-                    telemetry_task.set_name(f"client_telemetry_{client_name}")
-                else:
-                    _LOGGER.warning(f"Could not find contact for client telemetry request: {pubkey_prefix}")
-
-        # Auto-cleanup stale neighbors (once per day)
         if self._auto_cleanup_stale_neighbors and self._stale_neighbor_days > 0:
             now_ts = time.time()
-            if now_ts - self._last_stale_neighbor_cleanup >= 86400:  # 24 hours
+            if now_ts - self._last_stale_neighbor_cleanup >= DAILY_CLEANUP_INTERVAL:
                 self._last_stale_neighbor_cleanup = now_ts
                 removed = await self._cleanup_stale_neighbors(
                     self._stale_neighbor_days

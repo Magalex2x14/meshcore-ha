@@ -1,29 +1,27 @@
 """Logbook integration for MeshCore."""
 import asyncio
 import logging
-from typing import  Callable
+import math
+from collections.abc import Callable
 
-from homeassistant.core import HomeAssistant, callback, Event
+from homeassistant.core import Event, HomeAssistant, callback
 from homeassistant.util import dt as dt_util
 
 from .const import (
+    DEFAULT_DEVICE_NAME,
     DOMAIN,
     ENTITY_DOMAIN_BINARY_SENSOR,
-    DEFAULT_DEVICE_NAME,
-    CONF_ADAPTIVE_POLL_WAIT,
+    NodeType,
 )
+from .events import EVENT_MESSAGE, fire_delivery_update, fire_message
 from .utils import (
     create_message_correlation_key,
     get_channel_entity_id,
-    get_contact_entity_id
+    get_contact_entity_id,
+    lora_airtime,
 )
 
 _LOGGER = logging.getLogger(__name__)
-
-# Single event type for all messages
-EVENT_MESHCORE_MESSAGE = "meshcore_message"
-# Lightweight event for progressive delivery sensor updates (not logged)
-EVENT_MESHCORE_DELIVERY_UPDATE = "meshcore_delivery_update"
 
 
 @callback
@@ -39,7 +37,14 @@ def async_describe_events(
         data = event.data
         message = data.get("message", "")
         channel = data.get("channel", "")
-        sender = data.get("sender_name", "Unknown")
+        # A DM from a node we have no contact for carries sender_name None.
+        prefix = data.get("pubkey_prefix")
+        sender = data.get("sender_name") or (f"Unknown ({prefix[:6]})" if prefix else "Unknown")
+        # Room servers add the authors public key prefix as a signature
+        signature = data.get("signature")
+
+        if signature:
+            sender = data.get("author") or (f"Unknown ({signature[:6]})" if signature else "Unknown")
 
         # Format description based on message type and direction
         if channel:
@@ -57,7 +62,50 @@ def async_describe_events(
             "icon": icon,
         }
 
-    async_describe_event(DOMAIN, EVENT_MESHCORE_MESSAGE, process_message_event)
+    async_describe_event(DOMAIN, EVENT_MESSAGE, process_message_event)
+
+
+def channel_label(channel_info: dict | None, channel_idx: int) -> str:
+    """Name a channel for display, never returning an empty label.
+
+    The logbook renders a message with no channel as a direct message, so an
+    unnamed channel is shown by its index; channel 0 keeps the name it has
+    always been given.
+    """
+    name = (channel_info or {}).get("channel_name") or ""
+    if name.strip():
+        return name
+    return "public" if channel_idx == 0 else str(channel_idx)
+
+
+def _split_sender(message_text: str, coordinator) -> tuple[str, str, str]:
+    """Split "Name: text" into its sender, its text and the sender's key.
+
+    The firmware sends every channel message as "<name>: <text>", so the first
+    ": " separates the sender, whether or not the sender is a contact. The key
+    is filled when the name matches a contact on the companion or a discovered
+    contact.
+    """
+    name, sep, text = (message_text or "").partition(": ")
+    name = name.strip()
+    if not sep or not name:
+        return "Unknown", message_text, ""
+    return name, text.strip(), _sender_key(name, coordinator)
+
+
+def _sender_key(name: str, coordinator) -> str:
+    """Return the 12-character key of the contact with this advertised name."""
+    api = getattr(coordinator, "api", None)
+    if api is not None and api.connected:
+        contact = api.contact_by_name(name)
+        if isinstance(contact, dict):
+            return contact.get("public_key", "")[:12]
+    get_all = getattr(coordinator, "get_all_contacts", None)
+    for contact in get_all() if callable(get_all) else []:
+        if contact.get("adv_name") == name:
+            return contact.get("public_key", "")[:12]
+    return ""
+
 
 async def handle_channel_message(event, coordinator) -> None:
     """Handle channel message event."""
@@ -73,23 +121,8 @@ async def handle_channel_message(event, coordinator) -> None:
         
         # Get channel name from stored channel info
         channel_info = await coordinator.get_channel_info(channel_idx)
-        channel_name = channel_info.get("channel_name", "public" if channel_idx == 0 else f"{channel_idx}")
-
-        # Try to extract sender name from message format "Name: Message"
-        sender_name = "Unknown"
-        sender_pubkey = ""
-        if message_text and ":" in message_text:
-            parts = message_text.split(":", 1)
-            if len(parts) == 2 and parts[0].strip():
-                sender_name = parts[0].strip()
-                message_text = parts[1].strip()
-
-                # Use the provided coordinator for contact lookup
-                if coordinator and hasattr(coordinator, "api") and coordinator.api.mesh_core:
-                    # Try to find contact by name to get public key
-                    contact = coordinator.api.mesh_core.get_contact_by_name(sender_name)
-                    if contact and isinstance(contact, dict):
-                        sender_pubkey = contact.get("public_key", "")[:12]
+        channel_name = channel_label(channel_info, channel_idx)
+        sender_name, message_text, sender_pubkey = _split_sender(message_text, coordinator)
 
         # Check for Home Assistant instance
         if not hasattr(coordinator, "hass"):
@@ -160,7 +193,7 @@ async def handle_channel_message(event, coordinator) -> None:
         #   soon as data arrives. A background task then collects
         #   late-arriving repeater RX_LOGs and delivers them via
         #   progressive meshcore_delivery_update events.
-        adaptive = coordinator.config_entry.data.get(CONF_ADAPTIVE_POLL_WAIT, False)
+        adaptive = coordinator.settings.adaptive_poll_wait
         hash_key = None
         try:
             timestamp = payload.get("sender_timestamp")
@@ -199,15 +232,20 @@ async def handle_channel_message(event, coordinator) -> None:
             _LOGGER.debug("Error in RX_LOG correlation: %s", ex)
 
         # Fire the meshcore_message event
-        hass.bus.async_fire(EVENT_MESHCORE_MESSAGE, event_data)
+        fire_message(hass, coordinator.config_entry, event_data)
 
         # In adaptive mode, start background collection for late-arriving
         # repeater RX_LOGs (progressive delivery updates).
         if adaptive and hash_key is not None:
-            hass.async_create_task(
+            # A background task on the config entry: nothing awaits the result,
+            # so it must not hold up Home Assistant startup, and it is
+            # cancelled when the entry unloads.
+            coordinator.config_entry.async_create_background_task(
+                hass,
                 _collect_incoming_rx_logs(
                     hass, coordinator, hash_key, event_data
-                )
+                ),
+                "meshcore_incoming_rx_logs",
             )
 
         _LOGGER.debug(
@@ -274,7 +312,7 @@ async def _collect_incoming_rx_logs(
             # sender_name, message, and timestamp — enough for downstream
             # listeners to correlate back to a previously-received
             # meshcore_message event without re-hashing the message text.
-            hass.bus.async_fire(EVENT_MESHCORE_DELIVERY_UPDATE, update_data)
+            fire_delivery_update(hass, coordinator.config_entry, update_data)
 
     except Exception as ex:
         _LOGGER.debug("Error in background RX_LOG collection: %s", ex)
@@ -303,16 +341,31 @@ def handle_contact_message(event, coordinator) -> None:
         hass = coordinator.hass
         device_key = coordinator.pubkey if hasattr(coordinator, "pubkey") else "unknown"
 
-        # Look up contact name from pubkey_prefix using MeshCore API
-        contact_name = "Unknown"
-        if hasattr(coordinator, "api") and coordinator.api.mesh_core:
-            # Try to find contact by public key prefix
-            contact = coordinator.api.mesh_core.get_contact_by_key_prefix(pubkey_prefix)
-            if contact and isinstance(contact, dict):
-                contact_name = contact.get("adv_name", "Unknown")
+        # Special handling for room server messages: the author is identified by the signature field
+        signature = payload.get("signature", "")
+        author = None
+        is_room_server = False
 
-        if contact_name == "Unknown" and pubkey_prefix:
-            contact_name = f"Unknown ({pubkey_prefix[:6]})"
+        # Look up contact name from pubkey_prefix using MeshCore API.
+        # A sender this node has no contact for is reported as such: the key
+        # prefix below identifies them, so there is no name to invent.
+        contact_name = None
+        if hasattr(coordinator, "api") and coordinator.api.connected:
+            # Try to find contact by public key prefix
+            contact = coordinator.api.contact_by_prefix(pubkey_prefix)
+            if contact and isinstance(contact, dict):
+                contact_name = contact.get("adv_name") or None
+
+                # Flag if the message is from a room server
+                node_type = contact.get("type")
+                if node_type == NodeType.ROOM_SERVER:
+                    is_room_server = True
+
+            # Find the author for a room server message
+            if is_room_server and signature:
+                contact = coordinator.api.contact_by_prefix(signature)
+                if contact and isinstance(contact, dict):
+                    author = contact.get("adv_name") or None
 
         # Generate entity ID matching MeshCoreMessageEntity
         entity_id = get_contact_entity_id(
@@ -351,8 +404,12 @@ def handle_contact_message(event, coordinator) -> None:
         if snr is not None:
             event_data["snr"] = snr
 
+        if is_room_server and signature:
+            event_data["author"] = author
+            event_data["signature"] = signature
+
         # Fire event
-        hass.bus.async_fire(EVENT_MESHCORE_MESSAGE, event_data)
+        fire_message(hass, coordinator.config_entry, event_data)
 
         _LOGGER.debug(
             "Logged direct message from %s (%s): %s",
@@ -362,6 +419,75 @@ def handle_contact_message(event, coordinator) -> None:
         )
     except Exception as ex:
         _LOGGER.error("Error handling contact message: %s", ex, exc_info=True)
+
+# Repeat collection for an outgoing channel message, in 1-second passes.
+_MIN_COLLECTION_PASSES = 4
+_MAX_COLLECTION_PASSES = 20  # well inside the 60 s outgoing-key reservation
+# A repeater holds a flood back for a random 0 to 5 x airtime x txdelay, and
+# MeshCore's default txdelay is 0.5.
+_REPEAT_DELAY_AIRTIMES = 2.5
+_GRP_TXT_OVERHEAD = 6  # header, path length, one path hash, channel hash, 2-byte MAC
+# The companion pushes a received packet to HA only when it fits one serial
+# frame (companion_radio MyMesh::logRxRaw: len + 3 <= MAX_FRAME_SIZE). The
+# limit is 176 from companion firmware 1.16.0; it was 172 before that.
+_COMPANION_MAX_FRAME = 176
+# The most a relayed copy carries around the ciphertext: header, path length,
+# a 4-byte path hash, 4 transport-code bytes, channel hash and 2-byte MAC.
+_RELAYED_OVERHEAD_MAX = 13
+
+
+def _grp_txt_ciphertext_len(sender_name: str, message_text: str) -> int:
+    """Return the encrypted body length: timestamp, type byte, "<sender>: <text>"."""
+    plaintext = 5 + len(f"{sender_name}: {message_text}".encode())
+    return math.ceil(plaintext / 16) * 16
+
+
+def _repeats_observable(sender_name: str, message_text: str) -> bool:
+    """Whether a relayed copy of this channel message can reach HA at all.
+
+    A longer one is relayed but never pushed by the companion, so hearing
+    nothing back says nothing about delivery.
+    """
+    relayed = _RELAYED_OVERHEAD_MAX + _grp_txt_ciphertext_len(sender_name, message_text)
+    return relayed + 3 <= _COMPANION_MAX_FRAME
+
+
+def _collection_passes(radio: dict, sender_name: str, message_text: str) -> int:
+    """Return how many 1-second passes can catch a channel message's last repeat.
+
+    That repeat lands after our own send, the longest random repeater delay
+    and the repeat itself, so long messages on slow presets outrun a fixed
+    four seconds. Without the radio's settings the old four-pass window stays.
+    """
+    try:
+        sf, bw, cr = int(radio["radio_sf"]), float(radio["radio_bw"]), int(radio["radio_cr"])
+    except (KeyError, TypeError, ValueError):
+        return _MIN_COLLECTION_PASSES
+    if not (5 <= sf <= 12 and bw > 0 and 5 <= cr <= 8):
+        return _MIN_COLLECTION_PASSES
+    packet = _GRP_TXT_OVERHEAD + _grp_txt_ciphertext_len(sender_name, message_text)
+    window = lora_airtime(packet, sf, bw, cr) * (2 + _REPEAT_DELAY_AIRTIMES) + 1.0
+    return max(_MIN_COLLECTION_PASSES, min(math.ceil(window), _MAX_COLLECTION_PASSES))
+
+
+def _collected(
+    base: dict, rx_logs: list, *, progressive: bool = False, collecting: bool | None = None
+) -> dict:
+    """Return an outgoing channel event carrying the receptions heard so far.
+
+    ``collecting`` says whether more receptions may still arrive, which is what
+    tells a listener that an empty count is "nothing yet" rather than "nobody".
+    """
+    event = {
+        **base,
+        "rx_log_data": list(rx_logs),
+        "repeater_count": len(rx_logs),
+        "progressive": progressive,
+    }
+    if collecting is not None:
+        event["collecting"] = collecting
+    return event
+
 
 async def handle_outgoing_message(event_data, coordinator) -> None:
     """Handle outgoing message events from the new message_sent event."""
@@ -374,6 +500,7 @@ async def handle_outgoing_message(event_data, coordinator) -> None:
         return
         
     hass = coordinator.hass
+    entry = coordinator.config_entry
     message_type = event_data.get("message_type")
     message_text = event_data.get("message", "")
     device_key = coordinator.pubkey
@@ -414,7 +541,10 @@ async def handle_outgoing_message(event_data, coordinator) -> None:
             logbook_event["ack_received"] = ack_received
 
         # Fire event
-        hass.bus.async_fire(EVENT_MESHCORE_MESSAGE, logbook_event)
+        fire_message(hass, entry, logbook_event)
+        # The ACK wait is over either way, so this is the message's last word:
+        # delivery listeners get the outcome without re-reading the logbook.
+        fire_delivery_update(hass, entry, {**logbook_event, "progressive": False})
 
         _LOGGER.debug(
             "Logged outgoing direct message to %s (%s): %s (ack: %s)",
@@ -429,7 +559,7 @@ async def handle_outgoing_message(event_data, coordinator) -> None:
         channel_idx = event_data.get("channel_idx", 0)
         # Get actual channel name from stored channel info
         channel_info = await coordinator.get_channel_info(channel_idx)
-        channel_name = channel_info.get("channel_name", "public" if channel_idx == 0 else f"{channel_idx}")
+        channel_name = channel_label(channel_info, channel_idx)
 
         # Generate entity ID matching MeshCoreMessageEntity
         entity_id = get_channel_entity_id(
@@ -457,90 +587,93 @@ async def handle_outgoing_message(event_data, coordinator) -> None:
         # radio picks up those re-broadcasts as RX_LOG events. This lets us
         # count how many repeaters relayed our message.
         #
-        # We use rolling 1-second collection passes, firing a progressive
-        # event after each pass so the sensor updates in near-real-time.
-        # Using pop() on a match forces late arrivals into a new cache entry
-        # under the same key, which subsequent passes pick up.
-        NUM_COLLECTION_PASSES = 4
+        # The message itself is logged now, not when collection ends: a send
+        # is a fact as soon as the radio takes it, and a shutdown in between
+        # used to lose the entry entirely. What the repeaters heard follows as
+        # delivery updates, in rolling 1-second passes sized to the message's
+        # airtime. Using pop() on a match forces late arrivals into a new cache
+        # entry under the same key, which subsequent passes pick up.
+        sender_name = coordinator.api.node_name or device_name
+        num_passes = _collection_passes(coordinator.api.self_info, sender_name, message_text)
+        logbook_event["repeats_observable"] = _repeats_observable(sender_name, message_text)
         PASS_INTERVAL_SECONDS = 1.0
 
-        try:
-            send_timestamp = event_data.get("send_timestamp")
-
-            if channel_idx is not None and send_timestamp:
+        hash_key = None
+        send_timestamp = event_data.get("send_timestamp")
+        if channel_idx is not None and send_timestamp:
+            try:
                 # Single correlation key using channel + timestamp only.
                 # Text is excluded because the HA config name may differ from
                 # the on-device advertised name prepended to broadcasts.
                 hash_key = create_message_correlation_key(channel_idx, send_timestamp)
+            except Exception as ex:
+                _LOGGER.debug("Could not build the RX_LOG correlation key: %s", ex)
 
-                # Reserve this key so the incoming handler doesn't pop() it.
-                # The incoming handler fires 500ms faster and would steal entries
-                # before our first collection pass at 1000ms.
-                coordinator._outgoing_correlation_keys[hash_key] = True
-
-                all_rx_logs = []
-
-                try:
-                    for pass_num in range(NUM_COLLECTION_PASSES):
-                        await asyncio.sleep(PASS_INTERVAL_SECONDS)
-
-                        batch = coordinator._pending_rx_logs.pop(hash_key, None)
-                        if batch:
-                            all_rx_logs.extend(batch)
-                            _LOGGER.debug(
-                                "Pass %d: collected %d new RX_LOG(s), total %d",
-                                pass_num + 1, len(batch), len(all_rx_logs)
-                            )
-
-                        is_final = (pass_num == NUM_COLLECTION_PASSES - 1)
-                        update_event = dict(logbook_event)
-                        update_event["rx_log_data"] = list(all_rx_logs)
-                        update_event["repeater_count"] = len(all_rx_logs)
-                        update_event["progressive"] = not is_final
-
-                        if is_final:
-                            # Final pass: fire the real logbook event (single entry)
-                            hass.bus.async_fire(EVENT_MESHCORE_MESSAGE, update_event)
-                        else:
-                            # Intermediate: lightweight event only the sensor listens to.
-                            # Correlation fields: every meshcore_delivery_update carries
-                            # entity_id, sender_name, message, and timestamp — enough
-                            # for downstream listeners to correlate back to a
-                            # previously-received meshcore_message event without
-                            # re-hashing the message text.
-                            hass.bus.async_fire(EVENT_MESHCORE_DELIVERY_UPDATE, update_event)
-                finally:
-                    # Always release the reservation so the cache key can be
-                    # reused by future messages on the same channel+timestamp.
-                    coordinator._outgoing_correlation_keys.pop(hash_key, None)
-
-                if not all_rx_logs:
-                    # Log diagnostic info to help debug correlation mismatches
-                    cache_keys = list(coordinator._pending_rx_logs.keys())
-                    _LOGGER.debug(
-                        "No RX_LOG correlated with outgoing channel message. "
-                        "ch=%s, ts=%s, hash=%s, pending_cache_keys=%s",
-                        channel_idx, send_timestamp,
-                        hash_key[:8], cache_keys[:5]
-                    )
-                else:
-                    _LOGGER.debug(
-                        "Correlated outgoing channel message with "
-                        "%d RX_LOG reception(s) total",
-                        len(all_rx_logs)
-                    )
-            else:
-                # No timestamp available for correlation, fire single event
-                logbook_event["repeater_count"] = 0
-                hass.bus.async_fire(EVENT_MESHCORE_MESSAGE, logbook_event)
-        except Exception as ex:
-            _LOGGER.debug(f"Error correlating outgoing channel message with RX_LOG: {ex}")
-            # Fire event even on error so logbook still gets the entry
-            hass.bus.async_fire(EVENT_MESHCORE_MESSAGE, logbook_event)
-
+        fire_message(
+            hass, entry, _collected(logbook_event, [], collecting=hash_key is not None)
+        )
         _LOGGER.debug(
-            "Logged outgoing channel message to %s: %s (repeaters: %s)",
+            "Logged outgoing channel message to %s: %s",
             channel_name,
             message_text[:50] + ("..." if len(message_text) > 50 else ""),
-            logbook_event.get("repeater_count", "unknown")
         )
+        if hash_key is None:
+            return
+
+        # Reserve this key so the incoming handler doesn't pop() it.
+        # The incoming handler fires 500ms faster and would steal entries
+        # before our first collection pass at 1000ms.
+        coordinator._outgoing_correlation_keys[hash_key] = True
+        all_rx_logs: list = []
+
+        try:
+            for pass_num in range(num_passes):
+                await asyncio.sleep(PASS_INTERVAL_SECONDS)
+
+                batch = coordinator._pending_rx_logs.pop(hash_key, None)
+                if batch:
+                    all_rx_logs.extend(batch)
+                    _LOGGER.debug(
+                        "Pass %d: collected %d new RX_LOG(s), total %d",
+                        pass_num + 1, len(batch), len(all_rx_logs)
+                    )
+
+                # Correlation fields: every meshcore_delivery_update carries
+                # entity_id, sender_name, message, send_id and timestamp —
+                # enough to correlate back to the meshcore_message that
+                # announced this send.
+                fire_delivery_update(
+                    hass,
+                    entry,
+                    _collected(
+                        logbook_event,
+                        all_rx_logs,
+                        progressive=pass_num < num_passes - 1,
+                    ),
+                )
+        except asyncio.CancelledError:
+            # Unload or shutdown mid-collection: publish the count reached so
+            # far rather than leaving listeners on a progressive update forever.
+            fire_delivery_update(hass, entry, _collected(logbook_event, all_rx_logs))
+            raise
+        except Exception as ex:
+            _LOGGER.debug("Error correlating outgoing channel message with RX_LOG: %s", ex)
+            fire_delivery_update(hass, entry, _collected(logbook_event, all_rx_logs))
+        finally:
+            # Always release the reservation so the cache key can be
+            # reused by future messages on the same channel+timestamp.
+            coordinator._outgoing_correlation_keys.pop(hash_key, None)
+
+        if not all_rx_logs:
+            # Log diagnostic info to help debug correlation mismatches
+            cache_keys = list(coordinator._pending_rx_logs.keys())
+            _LOGGER.debug(
+                "No RX_LOG correlated with outgoing channel message. "
+                "ch=%s, ts=%s, hash=%s, pending_cache_keys=%s",
+                channel_idx, send_timestamp, hash_key[:8], cache_keys[:5]
+            )
+        else:
+            _LOGGER.debug(
+                "Correlated outgoing channel message with %d RX_LOG reception(s) total",
+                len(all_rx_logs)
+            )

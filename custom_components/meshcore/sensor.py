@@ -4,10 +4,8 @@ from __future__ import annotations
 import logging
 import time
 from datetime import datetime
-from typing import Any, Dict
-from meshcore import EventType
-from meshcore.events import Event
-from custom_components.meshcore import MeshCoreDataUpdateCoordinator
+from typing import Any, Final
+
 from homeassistant.components.sensor import (
     SensorDeviceClass,
     SensorEntity,
@@ -16,37 +14,38 @@ from homeassistant.components.sensor import (
 )
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers.device_registry import async_entries_for_config_entry
+from homeassistant.helpers.device_registry import async_get as async_get_device_registry
 from homeassistant.helpers.entity import DeviceInfo, EntityCategory
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
-from homeassistant.helpers.device_registry import async_get as async_get_device_registry
 from homeassistant.helpers.update_coordinator import (
     CoordinatorEntity,
     DataUpdateCoordinator,
 )
 
+from custom_components.meshcore import MeshCoreDataUpdateCoordinator
+from meshcore import EventType
+from meshcore.events import Event
+
 from .const import (
+    CLI_CONSOLE_MAX_LINES,
+    CONF_REPEATER_NEIGHBORS_ENABLED,
     DOMAIN,
     ENTITY_DOMAIN_SENSOR,
-    CONF_REPEATER_SUBSCRIPTIONS,
-    CONF_REPEATER_NEIGHBORS_ENABLED,
-    CONF_TRACKED_CLIENTS,
-    CONF_SELF_DIAGNOSTICS_ENABLED,
-    CONF_CLI_CONSOLE_ENABLED,
-    CLI_CONSOLE_MAX_LINES,
-    CONF_LIMIT_DISCOVERED_CONTACTS,
-    CONF_MAX_DISCOVERED_CONTACTS,
-    DEFAULT_MAX_DISCOVERED_CONTACTS,
-    SENSOR_AVAILABILITY_TIMEOUT_MULTIPLIER,
     NEIGHBOR_STALE_THRESHOLD,
     SEEN_WINDOW_SECS,
+    SENSOR_AVAILABILITY_TIMEOUT_MULTIPLIER,
     NodeType,
 )
-from .utils import (
-    format_entity_id,
-    calculate_battery_percentage,
-    sanitize_name,
-)
 from .telemetry_sensor import TelemetrySensorManager
+from .traffic import GOVERNED_LANES
+from .utils import (
+    calculate_battery_percentage,
+    format_entity_id,
+    sanitize_name,
+    via_companion,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -154,6 +153,17 @@ SENSORS = [
         icon="mdi:radio"
     ),
 ]
+
+# Main-device sensors filled from the node's SELF_INFO payload, mapped to the
+# field each one reads.
+SELF_INFO_FIELDS: Final[dict[str, str]] = {
+    "tx_power": "tx_power",
+    "latitude": "adv_lat",
+    "longitude": "adv_lon",
+    "frequency": "radio_freq",
+    "bandwidth": "radio_bw",
+    "spreading_factor": "radio_sf",
+}
 
 # Self-diagnostic sensors for the local companion node.
 # Created only when CONF_SELF_DIAGNOSTICS_ENABLED is set (default off). Sourced
@@ -384,7 +394,9 @@ REPEATER_SENSORS = [
     ),
     SensorEntityDescription(
         key="full_evts",
-        state_class=SensorStateClass.TOTAL_INCREASING,
+        # Not a counter: since firmware 1.6.1 this is a latching error-flag bitmask (1 = no free
+        # packet buffer, 2 = CAD timeout, 4 = start-RX timeout) that only a reboot clears. A
+        # total_increasing class would record every clear as a long-term-statistics meter reset.
         icon="mdi:alert-circle",
     ),
     SensorEntityDescription(
@@ -491,6 +503,105 @@ REPEATER_SENSORS = [
 ]
 
 
+def _is_sensor_node(coordinator, node_config: dict) -> bool:
+    """Whether a tracked node runs sensor firmware.
+
+    That firmware answers neither status nor neighbour requests, so the sensors
+    fed by those answers would never get a value. A node whose contact is not
+    known yet is treated as a repeater.
+    """
+    contact = coordinator.get_contact_by_prefix(node_config.get("pubkey_prefix", ""))
+    return contact.get("type") == NodeType.SENSOR
+
+
+def _remove_repeater_only_sensors(hass: HomeAssistant, coordinator, node_config: dict) -> None:
+    """Remove the repeater-only sensors that older versions gave a sensor node."""
+    prefix = node_config.get("pubkey_prefix", "")
+    device_id = f"{coordinator.config_entry.entry_id}_repeater_{prefix}"
+    entity_registry = er.async_get(hass)
+
+    def registered(unique_id: str) -> str | None:
+        return entity_registry.async_get_entity_id(ENTITY_DOMAIN_SENSOR, DOMAIN, unique_id)
+
+    for description in REPEATER_SENSORS:
+        if entity_id := registered(f"{device_id}_{description.key}_{prefix[:6]}"):
+            entity_registry.async_remove(entity_id)
+    if prefix in coordinator._repeater_neighbors or registered(f"{device_id}_neighbor_count"):
+        coordinator.cleanup_neighbor_entities(prefix)
+
+
+def build_neighbor_count_sensors(coordinator, repeater: dict) -> list[SensorEntity]:
+    """Build a repeater's neighbour counter, or nothing when the toggle is off.
+
+    Split out so turning neighbours on for a tracked repeater creates the same
+    sensor a fresh setup would have created.
+    """
+    if not repeater.get(CONF_REPEATER_NEIGHBORS_ENABLED, False) or _is_sensor_node(
+        coordinator, repeater
+    ):
+        return []
+    try:
+        return [
+            MeshCoreNeighborCountSensor(
+                coordinator,
+                repeater.get("pubkey_prefix", ""),
+                repeater.get("name", "Unknown"),
+            )
+        ]
+    except Exception as ex:
+        _LOGGER.error(f"Error creating neighbor count sensor for repeater: {ex}")
+        return []
+
+
+def build_node_sensors(
+    coordinator, node_config: dict, node_type: str
+) -> list[SensorEntity]:
+    """Build one tracked node's static sensors, in the order setup builds them.
+
+    Setup and a live tracked-node add both come through here, so a node added
+    to a loaded entry gets the entity ids a fresh setup would have given it.
+    """
+    entities: list[SensorEntity] = []
+
+    if node_type == "repeater" and not _is_sensor_node(coordinator, node_config):
+        for description in REPEATER_SENSORS:
+            try:
+                entities.append(
+                    MeshCoreRepeaterSensor(coordinator, description, node_config)
+                )
+            except Exception as ex:
+                _LOGGER.error(f"Error creating repeater sensor {description.key}: {ex}")
+
+    for path_description in PATH_SENSORS:
+        try:
+            entities.append(
+                MeshCorePathSensor(coordinator, path_description, node_config, node_type)
+            )
+        except Exception as ex:
+            _LOGGER.error(
+                f"Error creating path sensor {path_description.key} "
+                f"for {node_type}: {ex}"
+            )
+
+    for reliability_description in RELIABILITY_SENSORS:
+        try:
+            entities.append(
+                MeshCoreReliabilitySensor(
+                    coordinator, reliability_description, node_config, node_type
+                )
+            )
+        except Exception as ex:
+            _LOGGER.error(
+                f"Error creating reliability sensor {reliability_description.key} "
+                f"for {node_type}: {ex}"
+            )
+
+    if node_type == "repeater":
+        entities.extend(build_neighbor_count_sensors(coordinator, node_config))
+
+    return entities
+
+
 async def async_setup_entry(
     hass: HomeAssistant, entry: ConfigEntry, async_add_entities: AddEntitiesCallback
 ) -> None:
@@ -508,7 +619,7 @@ async def async_setup_entry(
     # Create self-diagnostic sensors only when opted in (default off). These
     # subscribe to the STATS_CORE/RADIO/PACKETS events emitted by the local
     # get_stats_* polling added to the coordinator.
-    if entry.data.get(CONF_SELF_DIAGNOSTICS_ENABLED, False):
+    if coordinator.settings.self_diagnostics_enabled:
         for description in SELF_DIAGNOSTIC_SENSORS:
             entities.append(MeshCoreSensor(coordinator, description))
 
@@ -521,7 +632,7 @@ async def async_setup_entry(
     # Add the CLI console transcript sensor only when opted in (default off).
     # execute_command / execute_command_ui with record_to_console record
     # command/response pairs into this entity so the output is visible in the UI.
-    if entry.data.get(CONF_CLI_CONSOLE_ENABLED, False):
+    if coordinator.settings.cli_console_enabled:
         entities.append(MeshCoreCLIConsoleSensor(coordinator))
 
     # Store the async_add_entities function for later use
@@ -529,14 +640,14 @@ async def async_setup_entry(
 
     # Initialize telemetry sensor manager for dynamic sensor creation
     coordinator.telemetry_manager = TelemetrySensorManager(coordinator, async_add_entities)
-    await coordinator.telemetry_manager.setup_telemetry_listener()
+    entry.async_on_unload(coordinator.telemetry_manager.setup_telemetry_listener())
 
     # First, handle cleanup of removed repeater devices
     # Get registries
     device_registry = async_get_device_registry(hass)
 
     # Add repeater stat sensors if any repeaters are configured
-    repeater_subscriptions = entry.data.get(CONF_REPEATER_SUBSCRIPTIONS, [])
+    repeater_subscriptions = coordinator.settings.repeater_records
 
     # Create a set of device IDs for active repeaters - using pubkey_prefix for more stable IDs
     active_repeater_device_ids = set()
@@ -545,7 +656,7 @@ async def async_setup_entry(
         active_repeater_device_ids.add(device_id)
 
     # Find and remove any repeater devices that are no longer in the configuration
-    for device in list(device_registry.devices.values()):
+    for device in async_entries_for_config_entry(device_registry, entry.entry_id):
         # Check if this is a device from this integration
         for identifier in device.identifiers:
             if identifier[0] == DOMAIN:
@@ -560,93 +671,17 @@ async def async_setup_entry(
                     _LOGGER.info(f"Removing device {device.name} ({device_id}) as it's no longer configured")
                     device_registry.async_remove_device(device.id)
 
-    if repeater_subscriptions:
-        for repeater in repeater_subscriptions:
-            _LOGGER.info(f"Creating sensors for repeater: {repeater.get("name")} ({repeater.get("pubkey_prefix")})")
-
-            # Create repeater sensors for other stats (not status which is now a binary sensor)
-            for description in REPEATER_SENSORS:
-                try:
-                    # Create a sensor for this repeater stat with public key
-                    sensor = MeshCoreRepeaterSensor(
-                        coordinator,
-                        description,
-                        repeater
-                    )
-                    entities.append(sensor)
-                except Exception as ex:
-                    _LOGGER.error(f"Error creating repeater sensor {description.key}: {ex}")
-
-            # Add path tracking sensors for this repeater
-            for path_description in PATH_SENSORS:
-                try:
-                    sensor = MeshCorePathSensor(
-                        coordinator,
-                        path_description,
-                        repeater,
-                        "repeater"
-                    )
-                    entities.append(sensor)
-                except Exception as ex:
-                    _LOGGER.error(f"Error creating path sensor {path_description.key} for repeater: {ex}")
-
-            # Add reliability tracking sensors for this repeater
-            for reliability_description in RELIABILITY_SENSORS:
-                try:
-                    sensor = MeshCoreReliabilitySensor(
-                        coordinator,
-                        reliability_description,
-                        repeater,
-                        "repeater"
-                    )
-                    entities.append(sensor)
-                except Exception as ex:
-                    _LOGGER.error(f"Error creating reliability sensor {reliability_description.key} for repeater: {ex}")
-
-            # Add neighbor count sensor when neighbor tracking is enabled
-            if repeater.get(CONF_REPEATER_NEIGHBORS_ENABLED, False):
-                try:
-                    entities.append(
-                        MeshCoreNeighborCountSensor(
-                            coordinator,
-                            repeater.get("pubkey_prefix", ""),
-                            repeater.get("name", "Unknown"),
-                        )
-                    )
-                except Exception as ex:
-                    _LOGGER.error(f"Error creating neighbor count sensor for repeater: {ex}")
+    for repeater in repeater_subscriptions:
+        _LOGGER.info(f"Creating sensors for repeater: {repeater.get("name")} ({repeater.get("pubkey_prefix")})")
+        if _is_sensor_node(coordinator, repeater):
+            _remove_repeater_only_sensors(hass, coordinator, repeater)
+        entities.extend(build_node_sensors(coordinator, repeater, "repeater"))
 
     # Add path sensors for tracked clients
-    client_subscriptions = entry.data.get(CONF_TRACKED_CLIENTS, [])
-    if client_subscriptions:
-        for client in client_subscriptions:
-            _LOGGER.info(f"Creating path sensors for client: {client.get('name')} ({client.get('pubkey_prefix')})")
-
-            # Add path tracking sensors for this client
-            for path_description in PATH_SENSORS:
-                try:
-                    sensor = MeshCorePathSensor(
-                        coordinator,
-                        path_description,
-                        client,
-                        "client"
-                    )
-                    entities.append(sensor)
-                except Exception as ex:
-                    _LOGGER.error(f"Error creating path sensor {path_description.key} for client: {ex}")
-
-            # Add reliability tracking sensors for this client
-            for reliability_description in RELIABILITY_SENSORS:
-                try:
-                    sensor = MeshCoreReliabilitySensor(
-                        coordinator,
-                        reliability_description,
-                        client,
-                        "client"
-                    )
-                    entities.append(sensor)
-                except Exception as ex:
-                    _LOGGER.error(f"Error creating reliability sensor {reliability_description.key} for client: {ex}")
+    client_subscriptions = coordinator.settings.client_records
+    for client in client_subscriptions:
+        _LOGGER.info(f"Creating path sensors for client: {client.get('name')} ({client.get('pubkey_prefix')})")
+        entities.extend(build_node_sensors(coordinator, client, "client"))
 
     # Add message delivery status sensor (tracks repeater count for channel msgs, ACK for direct msgs)
     delivery_sensor = LastMessageDeliverySensor(coordinator)
@@ -664,32 +699,38 @@ async def async_setup_entry(
     # - meshcore_message_sent: fires immediately when a message is sent (from services.py)
     # - meshcore_delivery_update: fires on each intermediate collection pass (sensor only)
     # - meshcore_message: fires once on the final pass (logbook + sensor)
-    from .logbook import EVENT_MESHCORE_MESSAGE, EVENT_MESHCORE_DELIVERY_UPDATE
+    from .events import EVENT_DELIVERY_UPDATE, EVENT_MESSAGE
 
     @callback
     def _handle_message_sent(event):
         """Immediately set sensor to 'waiting' when a message is sent."""
         data = event.data
-        if data.get("message_type"):
+        if data.get("entry_id") == entry.entry_id and data.get("message_type"):
             delivery_sensor.set_waiting(data)
 
     @callback
     def _handle_delivery_update(event):
         """Update delivery sensor on each progressive collection pass."""
         data = event.data
-        if data.get("outgoing") and data.get("message_type"):
+        if (
+            data.get("entry_id") == entry.entry_id
+            and data.get("outgoing") and data.get("message_type")
+        ):
             delivery_sensor.update_from_event(data)
 
     @callback
     def _handle_message_event(event):
         """Update delivery sensor on the final logbook event."""
         data = event.data
-        if data.get("outgoing") and data.get("message_type"):
+        if (
+            data.get("entry_id") == entry.entry_id
+            and data.get("outgoing") and data.get("message_type")
+        ):
             delivery_sensor.update_from_event(data)
 
     unsub_sent = hass.bus.async_listen(f"{DOMAIN}_message_sent", _handle_message_sent)
-    unsub_delivery = hass.bus.async_listen(EVENT_MESHCORE_DELIVERY_UPDATE, _handle_delivery_update)
-    unsub_logbook = hass.bus.async_listen(EVENT_MESHCORE_MESSAGE, _handle_message_event)
+    unsub_delivery = hass.bus.async_listen(EVENT_DELIVERY_UPDATE, _handle_delivery_update)
+    unsub_logbook = hass.bus.async_listen(EVENT_MESSAGE, _handle_message_event)
     entry.async_on_unload(unsub_sent)
     entry.async_on_unload(unsub_delivery)
     entry.async_on_unload(unsub_logbook)
@@ -745,6 +786,13 @@ class RateLimiterSensor(CoordinatorEntity, SensorEntity):
     """Sensor for monitoring rate limiter token bucket."""
 
     _attr_has_entity_name = True
+    # Credits, deadlines and the deferral list move on every tick; only the
+    # policy and the lane rates are worth a database row.
+    _unrecorded_attributes = frozenset(
+        {"deferred_nodes"}
+        | {f"{lane}_credits" for lane in GOVERNED_LANES}
+        | {f"{lane}_next_eligible" for lane in GOVERNED_LANES}
+    )
 
     def __init__(self, coordinator: MeshCoreDataUpdateCoordinator) -> None:
         """Initialize the rate limiter sensor."""
@@ -789,6 +837,11 @@ class RateLimiterSensor(CoordinatorEntity, SensorEntity):
         tokens = self.coordinator._rate_limiter.get_tokens()
         _LOGGER.debug(f"Rate limiter tokens: {tokens}")
         return tokens
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any] | None:
+        """Publish the governed lane rates; legacy has one pool and no lanes."""
+        return self.coordinator.traffic_attributes()
 
     @property
     def available(self) -> bool:
@@ -867,9 +920,9 @@ class LastMessageDeliverySensor(CoordinatorEntity, SensorEntity):
         return True
 
     @property
-    def extra_state_attributes(self) -> Dict[str, Any]:
+    def extra_state_attributes(self) -> dict[str, Any]:
         """Return detailed delivery data as attributes."""
-        attrs: Dict[str, Any] = {}
+        attrs: dict[str, Any] = {}
         if self._message_type is not None:
             attrs["message_type"] = self._message_type
         if self._last_message is not None:
@@ -976,8 +1029,11 @@ class LastMessageDeliverySensor(CoordinatorEntity, SensorEntity):
             self._ack_received = None
             self._receiver = None
             count = self._repeater_count or 0
-            if count == 0 and is_progressive:
+            if count == 0 and (is_progressive or event_data.get("collecting")):
                 self._state = "Waiting"
+            elif count == 0 and event_data.get("repeats_observable") is False:
+                # Too long for the companion to report a repeat: not a failure.
+                self._state = "Unconfirmed"
             else:
                 self._state = f"{count} Repeater{'s' if count != 1 else ''}"
 
@@ -1044,120 +1100,90 @@ class MeshCoreSensor(CoordinatorEntity, SensorEntity):
     async def async_added_to_hass(self):
         """Register event handlers when entity is added to hass."""
         await super().async_added_to_hass()
-        meshcore = self.coordinator.api.mesh_core
+        session = self.coordinator.api
         key = self.entity_description.key
 
         if key == "node_status":
             def update_status(event: Event):
+                if self.hass is None:
+                    return
                 self._native_value = "online" if self.coordinator.api.connected else "offline"
                 self.async_write_ha_state()
-            meshcore.dispatcher.subscribe(
-                None,
-                update_status,
-            )
+            self.async_on_remove(session.subscribe(None, update_status))
             # Seed initial state from the current connection: the API may
             # already be connected before the first event arrives post-restart.
             self._native_value = "online" if self.coordinator.api.connected else "offline"
 
         elif key == "battery_voltage":
             def update_battery(event: Event):
-                self._native_value = event.payload.get("level") / 1000.0  # Convert from mV to V
-            meshcore.dispatcher.subscribe(
-                EventType.BATTERY,
-                update_battery,
-            )
+                voltage_mv = event.payload.get("level")
+                self._native_value = (
+                    voltage_mv / 1000.0
+                    if isinstance(voltage_mv, (int, float)) and voltage_mv > 0
+                    else None
+                )
+            self.async_on_remove(session.subscribe(EventType.BATTERY, update_battery))
 
         elif key == "battery_percentage":
             def update_battery(event: Event):
                 voltage_mv = event.payload.get("level")
                 self._native_value = calculate_battery_percentage(voltage_mv)
-            meshcore.dispatcher.subscribe(
-                EventType.BATTERY,
-                update_battery,
-            )
+            self.async_on_remove(session.subscribe(EventType.BATTERY, update_battery))
 
         elif key == "node_count":
             def update_count(event: Event):
+                if self.hass is None:
+                    return
                 # Count all added contacts + self
                 self._native_value = len([c for c in self.coordinator.get_all_contacts() if c.get("added_to_node", True)]) + 1
                 self.async_write_ha_state()
-            meshcore.dispatcher.subscribe(
-                EventType.CONTACTS,
-                update_count,
-            )
-            meshcore.dispatcher.subscribe(
-                EventType.NEW_CONTACT,
-                update_count,
-            )
+            self.async_on_remove(session.subscribe(EventType.CONTACTS, update_count))
+            self.async_on_remove(session.subscribe(EventType.NEW_CONTACT, update_count))
 
-        elif key == "tx_power":
-            def update_tx(event: Event):
-                self._native_value = event.payload.get("tx_power")
-                self.async_write_ha_state()
-            meshcore.dispatcher.subscribe(
-                EventType.SELF_INFO,
-                update_tx,
-            )
+        elif key in SELF_INFO_FIELDS:
+            field = SELF_INFO_FIELDS[key]
 
-        elif key == "latitude":
-            def update_lat(event: Event):
-                self._native_value = event.payload.get("adv_lat")
+            def update_self_info(event: Event):
+                """Track the radio identity the node advertises."""
+                if self.hass is None:
+                    return
+                self._native_value = event.payload.get(field)
                 self.async_write_ha_state()
-            meshcore.dispatcher.subscribe(
-                EventType.SELF_INFO,
-                update_lat,
-            )
 
-        elif key == "longitude":
-            def update_lon(event: Event):
-                self._native_value = event.payload.get("adv_lon")
-                self.async_write_ha_state()
-            meshcore.dispatcher.subscribe(
-                EventType.SELF_INFO,
-                update_lon,
-            )
+            def seed_self_info() -> None:
+                """Re-read the session's cached SELF_INFO after a connect."""
+                self._native_value = (session.self_info or {}).get(field)
+                if self.hass is not None:
+                    self.async_write_ha_state()
 
-        elif key == "frequency":
-            def update_freq(event: Event):
-                self._native_value = event.payload.get("radio_freq")
-                self.async_write_ha_state()
-            meshcore.dispatcher.subscribe(
-                EventType.SELF_INFO,
-                update_freq,
+            self.async_on_remove(
+                session.subscribe(EventType.SELF_INFO, update_self_info)
             )
-
-        elif key == "bandwidth":
-            def update_bw(event: Event):
-                self._native_value = event.payload.get("radio_bw")
-                self.async_write_ha_state()
-            meshcore.dispatcher.subscribe(
-                EventType.SELF_INFO,
-                update_bw,
-            )
-
-        elif key == "spreading_factor":
-            def update_sf(event: Event):
-                self._native_value = event.payload.get("radio_sf")
-                self.async_write_ha_state()
-            meshcore.dispatcher.subscribe(
-                EventType.SELF_INFO,
-                update_sf,
-            )
+            # SELF_INFO fires during the appstart handshake, before this entity
+            # subscribes, so the sensors stayed blank until the node happened to
+            # re-advertise. The session caches that same payload on every
+            # connect, so seed from it now and again on each connect edge.
+            self.async_on_remove(session.add_connect_hook(seed_self_info))
+            self._native_value = (session.self_info or {}).get(field)
 
         # --- Self-diagnostic sensors (local get_stats_* polling) ---
         # STATS_CORE
         elif key == "uptime":
             def update_uptime(event: Event):
+                if self.hass is None:
+                    return
                 value = event.payload.get("uptime_secs")
                 self._native_value = round(value / 60, 1) if isinstance(value, (int, float)) else None
                 self.async_write_ha_state()
-            meshcore.dispatcher.subscribe(EventType.STATS_CORE, update_uptime)
+            self.async_on_remove(session.subscribe(EventType.STATS_CORE, update_uptime))
 
         elif key == "tx_queue_len":
             def update_queue_len(event: Event):
+                if self.hass is None:
+                    return
                 self._native_value = event.payload.get("queue_len")
                 self.async_write_ha_state()
-            meshcore.dispatcher.subscribe(EventType.STATS_CORE, update_queue_len)
+            self.async_on_remove(session.subscribe(EventType.STATS_CORE, update_queue_len))
 
         # STATS_CORE `errors` is decoded into `problem` binary sensors
         # (see binary_sensor.py MeshCoreSelfDiagnosticBinarySensor) rather
@@ -1166,89 +1192,110 @@ class MeshCoreSensor(CoordinatorEntity, SensorEntity):
         # STATS_RADIO
         elif key == "noise_floor":
             def update_noise_floor(event: Event):
+                if self.hass is None:
+                    return
                 self._native_value = event.payload.get("noise_floor")
                 self.async_write_ha_state()
-            meshcore.dispatcher.subscribe(EventType.STATS_RADIO, update_noise_floor)
+            self.async_on_remove(session.subscribe(EventType.STATS_RADIO, update_noise_floor))
 
         elif key == "last_rssi":
             def update_last_rssi(event: Event):
+                if self.hass is None:
+                    return
                 self._native_value = event.payload.get("last_rssi")
                 self.async_write_ha_state()
-            meshcore.dispatcher.subscribe(EventType.STATS_RADIO, update_last_rssi)
+            self.async_on_remove(session.subscribe(EventType.STATS_RADIO, update_last_rssi))
 
         elif key == "last_snr":
             def update_last_snr(event: Event):
+                if self.hass is None:
+                    return
                 # SDK already unscales SNR (raw value was multiplied by 4)
                 self._native_value = event.payload.get("last_snr")
                 self.async_write_ha_state()
-            meshcore.dispatcher.subscribe(EventType.STATS_RADIO, update_last_snr)
+            self.async_on_remove(session.subscribe(EventType.STATS_RADIO, update_last_snr))
 
         elif key == "tx_airtime":
             def update_tx_airtime(event: Event):
+                if self.hass is None:
+                    return
                 value = event.payload.get("tx_air_secs")
                 self._native_value = round(value / 60, 1) if isinstance(value, (int, float)) else None
                 self.async_write_ha_state()
-            meshcore.dispatcher.subscribe(EventType.STATS_RADIO, update_tx_airtime)
+            self.async_on_remove(session.subscribe(EventType.STATS_RADIO, update_tx_airtime))
 
         elif key == "rx_airtime":
             def update_rx_airtime(event: Event):
+                if self.hass is None:
+                    return
                 value = event.payload.get("rx_air_secs")
                 self._native_value = round(value / 60, 1) if isinstance(value, (int, float)) else None
                 self.async_write_ha_state()
-            meshcore.dispatcher.subscribe(EventType.STATS_RADIO, update_rx_airtime)
+            self.async_on_remove(session.subscribe(EventType.STATS_RADIO, update_rx_airtime))
 
         # STATS_PACKETS
         elif key == "nb_recv":
             def update_nb_recv(event: Event):
+                if self.hass is None:
+                    return
                 self._native_value = event.payload.get("recv")
                 self.async_write_ha_state()
-            meshcore.dispatcher.subscribe(EventType.STATS_PACKETS, update_nb_recv)
+            self.async_on_remove(session.subscribe(EventType.STATS_PACKETS, update_nb_recv))
 
         elif key == "nb_sent":
             def update_nb_sent(event: Event):
+                if self.hass is None:
+                    return
                 self._native_value = event.payload.get("sent")
                 self.async_write_ha_state()
-            meshcore.dispatcher.subscribe(EventType.STATS_PACKETS, update_nb_sent)
+            self.async_on_remove(session.subscribe(EventType.STATS_PACKETS, update_nb_sent))
 
         elif key == "sent_flood":
             def update_sent_flood(event: Event):
+                if self.hass is None:
+                    return
                 self._native_value = event.payload.get("flood_tx")
                 self.async_write_ha_state()
-            meshcore.dispatcher.subscribe(EventType.STATS_PACKETS, update_sent_flood)
+            self.async_on_remove(session.subscribe(EventType.STATS_PACKETS, update_sent_flood))
 
         elif key == "sent_direct":
             def update_sent_direct(event: Event):
+                if self.hass is None:
+                    return
                 self._native_value = event.payload.get("direct_tx")
                 self.async_write_ha_state()
-            meshcore.dispatcher.subscribe(EventType.STATS_PACKETS, update_sent_direct)
+            self.async_on_remove(session.subscribe(EventType.STATS_PACKETS, update_sent_direct))
 
         elif key == "recv_flood":
             def update_recv_flood(event: Event):
+                if self.hass is None:
+                    return
                 self._native_value = event.payload.get("flood_rx")
                 self.async_write_ha_state()
-            meshcore.dispatcher.subscribe(EventType.STATS_PACKETS, update_recv_flood)
+            self.async_on_remove(session.subscribe(EventType.STATS_PACKETS, update_recv_flood))
 
         elif key == "recv_direct":
             def update_recv_direct(event: Event):
+                if self.hass is None:
+                    return
                 self._native_value = event.payload.get("direct_rx")
                 self.async_write_ha_state()
-            meshcore.dispatcher.subscribe(EventType.STATS_PACKETS, update_recv_direct)
+            self.async_on_remove(session.subscribe(EventType.STATS_PACKETS, update_recv_direct))
 
         elif key == "recv_errors":
             def update_recv_errors(event: Event):
+                if self.hass is None:
+                    return
                 # May be None on a legacy 26-byte STATS_PACKETS frame
                 self._native_value = event.payload.get("recv_errors")
                 self.async_write_ha_state()
-            meshcore.dispatcher.subscribe(EventType.STATS_PACKETS, update_recv_errors)
+            self.async_on_remove(session.subscribe(EventType.STATS_PACKETS, update_recv_errors))
 
 
     @property
     def device_info(self):
         return DeviceInfo(**self.coordinator.device_info)
 
-    @property
-    def native_value(self) -> Any:
-        return self._native_value
 
 class MeshCoreCompanionPrefixSensor(CoordinatorEntity, SensorEntity):
     """Sensor displaying the device's companion prefix from its public key.
@@ -1287,31 +1334,33 @@ class MeshCoreCompanionPrefixSensor(CoordinatorEntity, SensorEntity):
         self._path_hash_mode = 0
 
         # Try to read initial path_hash_mode from cached SELF_INFO
-        if coordinator.api._last_self_info:
-            self._path_hash_mode = coordinator.api._last_self_info.get(
-                "path_hash_mode", 0
-            )
+        if coordinator.api.self_info:
+            self._path_hash_mode = coordinator.api.self_info.get("path_hash_mode", 0)
 
-        # Subscribe to SELF_INFO for live updates
-        if coordinator.api.mesh_core:
-            meshcore = coordinator.api.mesh_core
+    async def async_added_to_hass(self) -> None:
+        """Track SELF_INFO for live key and path-hash-mode changes."""
+        await super().async_added_to_hass()
 
-            def update_from_self_info(event: Event):
-                changed = False
-                new_key = event.payload.get("public_key")
-                if new_key and new_key != self._full_key:
-                    self._full_key = new_key
-                    changed = True
-                new_mode = event.payload.get("path_hash_mode")
-                if new_mode is not None and new_mode != self._path_hash_mode:
-                    self._path_hash_mode = new_mode
-                    changed = True
-                if changed:
-                    self.async_write_ha_state()
+        def update_from_self_info(event: Event):
+            if self.hass is None:
+                return
+            changed = False
+            new_key = event.payload.get("public_key")
+            if new_key and new_key != self._full_key:
+                self._full_key = new_key
+                changed = True
+            new_mode = event.payload.get("path_hash_mode")
+            if new_mode is not None and new_mode != self._path_hash_mode:
+                self._path_hash_mode = new_mode
+                changed = True
+            if changed:
+                self.async_write_ha_state()
 
-            meshcore.dispatcher.subscribe(
+        self.async_on_remove(
+            self.coordinator.api.subscribe(
                 EventType.SELF_INFO, update_from_self_info
             )
+        )
 
     @property
     def _prefix_byte_len(self) -> int:
@@ -1491,7 +1540,7 @@ class MeshCoreReliabilitySensor(CoordinatorEntity, SensorEntity):
             "name": device_name,
             "manufacturer": "MeshCore",
             "model": f"Mesh {node_type.title()}",
-            "via_device": (DOMAIN, coordinator.config_entry.entry_id),
+            **via_companion(coordinator.hass, coordinator.config_entry.entry_id),
         }
         self._attr_device_info = DeviceInfo(**device_info)
 
@@ -1560,9 +1609,13 @@ class MeshCorePathSensor(CoordinatorEntity, SensorEntity):
             "name": device_name,
             "manufacturer": "MeshCore",
             "model": f"Mesh {node_type.title()}",
-            "via_device": (DOMAIN, coordinator.config_entry.entry_id),  # Link to the main device
+            **via_companion(coordinator.hass, coordinator.config_entry.entry_id),
         }
 
+        # A sensor node has no status sensors to put its firmware on the device.
+        firmware = coordinator.repeater_firmware(self.pubkey_prefix)
+        if node_type == "repeater" and firmware:
+            device_info["sw_version"] = firmware
         self._attr_device_info = DeviceInfo(**device_info)
         self._native_value = None
 
@@ -1570,25 +1623,20 @@ class MeshCorePathSensor(CoordinatorEntity, SensorEntity):
         """Register event handlers when entity is added to hass."""
         await super().async_added_to_hass()
 
-        # Only set up listener if MeshCore instance is available
-        if not self.coordinator.api.mesh_core:
-            _LOGGER.warning(f"No MeshCore instance available for path tracking: {self.node_name}")
-            return
-
         # Only set up if we have a pubkey_prefix
         if not self.pubkey_prefix:
             _LOGGER.warning(f"No pubkey_prefix available for node {self.node_name}, can't track path")
             return
 
-        meshcore = self.coordinator.api.mesh_core
+        session = self.coordinator.api
 
         def handle_contacts_event(event: Event):
             """Handle CONTACTS event to update path information."""
             if event.type != EventType.CONTACTS:
                 return
 
-            # Find our contact using the helper method
-            contact = meshcore.get_contact_by_key_prefix(self.pubkey_prefix)
+            # Find our contact through the session's contact view
+            contact = session.contact_by_prefix(self.pubkey_prefix)
             if contact:
                 # Update the sensor based on the description key
                 if self.entity_description.key == "out_path":
@@ -1598,10 +1646,7 @@ class MeshCorePathSensor(CoordinatorEntity, SensorEntity):
                     self._native_value = path_len if path_len != -1 else None
 
         # Subscribe to CONTACTS events
-        meshcore.dispatcher.subscribe(
-            EventType.CONTACTS,
-            handle_contacts_event
-        )
+        self.async_on_remove(session.subscribe(EventType.CONTACTS, handle_contacts_event))
 
         _LOGGER.debug(f"Set up path tracking for {self.node_type} {self.node_name} ({self.pubkey_prefix})")
 
@@ -1659,8 +1704,8 @@ class MeshCoreRepeaterSensor(CoordinatorEntity, SensorEntity):
             "name": device_name,
             "manufacturer": "MeshCore",
             "model": "Mesh Repeater",
-            "sw_version": repeater.get("firmware_version"),
-            "via_device": (DOMAIN, coordinator.config_entry.entry_id),  # Link to the main device
+            "sw_version": coordinator.repeater_firmware(self.public_key),
+            **via_companion(coordinator.hass, coordinator.config_entry.entry_id),
         }
 
         self._attr_device_info = DeviceInfo(**device_info)
@@ -1672,34 +1717,26 @@ class MeshCoreRepeaterSensor(CoordinatorEntity, SensorEntity):
         """Register event handlers when entity is added to hass."""
         await super().async_added_to_hass()
 
-        # Only set up listener if MeshCore instance is available
-        if not self.coordinator.api.mesh_core:
-            _LOGGER.warning(f"No MeshCore instance available for repeater stats subscription: {self.repeater_name}")
-            return
-
         # Only set up if we have a public key
         if not self.public_key:
             _LOGGER.warning(f"No public key available for repeater {self.repeater_name}, can't subscribe to events")
             return
 
         try:
-
-            # Use the provided pubkey_prefix for filtering (first 12 chars should match)
-            pubkey_prefix_filter = self.public_key[:12]
-
-            # Set up subscription for stats events with filter
-            self.coordinator.api.mesh_core.subscribe(
-                EventType.STATUS_RESPONSE,  # Status response event type
-                self._handle_stats_event,
-                {"pubkey_prefix": pubkey_prefix_filter}  # Filter by pubkey_prefix
+            self.async_on_remove(
+                self.coordinator.api.subscribe(
+                    EventType.STATUS_RESPONSE,
+                    self._handle_stats_event,
+                    attribute_filters={"pubkey_prefix": self.public_key[:12]},
+                )
             )
         except Exception as ex:
             _LOGGER.error(f"Error setting up repeater stats subscription for {self.repeater_name}: {ex}")
 
-
-
     async def _handle_stats_event(self, event):
         """Handle repeater stats events."""
+        if self.hass is None:
+            return
         # Create a deep copy of the payload to avoid modifying the original event
         if event.payload:
             if event.payload.get('uptime', 0) == 0:
@@ -1730,8 +1767,12 @@ class MeshCoreRepeaterSensor(CoordinatorEntity, SensorEntity):
         value = self._cached_stats.get(key)
 
         # Process the value based on the sensor type
-        if key == "bat" and isinstance(value, (int, float)) and value > 0:
-            return value / 1000.0  # Convert millivolts to volts
+        if key == "bat":
+            return (
+                value / 1000.0
+                if isinstance(value, (int, float)) and value > 0
+                else None
+            )
 
         elif key == "battery_percentage" and "bat" in self._cached_stats:
             voltage_mv = self._cached_stats["bat"]
@@ -1819,7 +1860,7 @@ class MeshCoreRepeaterSensor(CoordinatorEntity, SensorEntity):
         return self.repeater_name in repeater_stats
 
     @property
-    def extra_state_attributes(self) -> Dict[str, Any]:
+    def extra_state_attributes(self) -> dict[str, Any]:
         """Return additional state attributes."""
         # First try to use cached stats from events
         if self._cached_stats:
@@ -1973,7 +2014,7 @@ class MeshCoreNeighborSensor(CoordinatorEntity, SensorEntity):
             name=device_name,
             manufacturer="MeshCore",
             model="Mesh Repeater",
-            via_device=(DOMAIN, coordinator.config_entry.entry_id),
+            **via_companion(coordinator.hass, coordinator.config_entry.entry_id),
         )
 
     def _update_friendly_name(self):
@@ -2005,7 +2046,7 @@ class MeshCoreNeighborSensor(CoordinatorEntity, SensorEntity):
         data = self._neighbor_data
         if data is None:
             return False
-        secs_ago = data.get("secs_ago", 0)
+        secs_ago = self.coordinator.neighbor_age(data)
         return secs_ago < NEIGHBOR_STALE_THRESHOLD
 
     @property
@@ -2023,22 +2064,9 @@ class MeshCoreNeighborSensor(CoordinatorEntity, SensorEntity):
         if data is None:
             return {}
 
-        secs_ago = data.get("secs_ago", 0)
-
-        # Human-readable last seen
-        if secs_ago < 60:
-            last_seen = f"{secs_ago}s ago"
-        elif secs_ago < 3600:
-            last_seen = f"{secs_ago // 60}m {secs_ago % 60}s ago"
-        elif secs_ago < 86400:
-            hours = secs_ago // 3600
-            mins = (secs_ago % 3600) // 60
-            last_seen = f"{hours}h {mins}m ago"
-        else:
-            days = secs_ago // 86400
-            hours = (secs_ago % 86400) // 3600
-            last_seen = f"{days}d {hours}h ago"
-
+        # Only values that change when the neighbor data changes: an age
+        # computed from the clock would make every coordinator tick a new
+        # recorder row for every neighbor.
         last_updated = data.get("last_updated")
         last_updated_str = (
             datetime.fromtimestamp(last_updated).isoformat()
@@ -2047,8 +2075,6 @@ class MeshCoreNeighborSensor(CoordinatorEntity, SensorEntity):
         )
 
         return {
-            "secs_ago": secs_ago,
-            "last_seen": last_seen,
             "pubkey_prefix": self._neighbor_pubkey,
             "resolved_name": self._resolved_name,
             "last_updated": last_updated_str,
@@ -2111,7 +2137,7 @@ class MeshCoreNeighborSeenSensor(CoordinatorEntity, SensorEntity):
             name=device_name,
             manufacturer="MeshCore",
             model="Mesh Repeater",
-            via_device=(DOMAIN, coordinator.config_entry.entry_id),
+            **via_companion(coordinator.hass, coordinator.config_entry.entry_id),
         )
 
     def _update_friendly_name(self):
@@ -2143,7 +2169,7 @@ class MeshCoreNeighborSeenSensor(CoordinatorEntity, SensorEntity):
         data = self._neighbor_data
         if data is None:
             return False
-        secs_ago = data.get("secs_ago", 0)
+        secs_ago = self.coordinator.neighbor_age(data)
         return secs_ago < NEIGHBOR_STALE_THRESHOLD
 
     @property
@@ -2201,7 +2227,7 @@ class MeshCoreNeighborCountSensor(CoordinatorEntity, SensorEntity):
             name=device_name,
             manufacturer="MeshCore",
             model="Mesh Repeater",
-            via_device=(DOMAIN, coordinator.config_entry.entry_id),
+            **via_companion(coordinator.hass, coordinator.config_entry.entry_id),
         )
 
     @property
@@ -2220,7 +2246,7 @@ class MeshCoreNeighborCountSensor(CoordinatorEntity, SensorEntity):
         neighbors = self.coordinator._repeater_neighbors.get(self._repeater_pubkey, {})
         active = sum(
             1 for n in neighbors.values()
-            if n.get("secs_ago", 0) < NEIGHBOR_STALE_THRESHOLD
+            if self.coordinator.neighbor_age(n) < NEIGHBOR_STALE_THRESHOLD
         )
         return {"active": active, "stale": len(neighbors) - active}
 
@@ -2301,7 +2327,7 @@ class MeshCoreDiscoveredSummarySensor(CoordinatorEntity, SensorEntity):
         now = time.time()
 
         # Fixed-key per-type breakdown so the attribute shape never changes.
-        by_type: Dict[str, int] = {
+        by_type: dict[str, int] = {
             "chat": 0,           # NodeType.CLIENT
             "repeater": 0,       # NodeType.REPEATER
             "room_server": 0,    # NodeType.ROOM_SERVER
@@ -2341,10 +2367,8 @@ class MeshCoreDiscoveredSummarySensor(CoordinatorEntity, SensorEntity):
 
         # Capacity headroom: only meaningful when the discovered-contact limit
         # is enabled; otherwise the set is unbounded by count.
-        if self.coordinator.config_entry.data.get(CONF_LIMIT_DISCOVERED_CONTACTS, False):
-            max_contacts = self.coordinator.config_entry.data.get(
-                CONF_MAX_DISCOVERED_CONTACTS, DEFAULT_MAX_DISCOVERED_CONTACTS
-            )
+        if self.coordinator.settings.limit_discovered_contacts:
+            max_contacts = self.coordinator.settings.max_discovered_contacts
             capacity: Any = max_contacts
             capacity_used_pct: Any = (
                 round(100.0 * total / max_contacts, 1) if max_contacts else None

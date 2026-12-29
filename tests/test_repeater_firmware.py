@@ -8,6 +8,9 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from tests.support.modules import load_module
+from tests.support.session import StubSession
+
 
 class _EventType:
     CONTACT_MSG_RECV = "contact_msg_recv"
@@ -16,10 +19,11 @@ class _EventType:
 
 
 sys.modules["meshcore.events"].EventType = _EventType
-sys.modules[
-    "custom_components.meshcore.const"
-].CONF_REPEATER_SUBSCRIPTIONS = "repeater_subscriptions"
-sys.modules["custom_components.meshcore.const"].DOMAIN = "meshcore"
+# The helper reads records through the real settings codec and finds its device
+# through the real lookup helper, so load them for real.
+load_module("const")
+load_module("config")
+load_module("utils")
 
 _SPEC = importlib.util.spec_from_file_location(
     "custom_components.meshcore.repeater_firmware",
@@ -33,26 +37,42 @@ query = _MODULE.async_query_repeater_firmware
 refresh = _MODULE.async_refresh_repeater_firmware
 
 
-class _Dispatcher:
+class _Session:
+    """Stand in for RadioSession: one live subscription over a scripted radio."""
+
     def __init__(self, events):
         self.events = events
+        self.connected = True
+        self.commands = None
+        self.contact = None
         self.listener_registered = False
         self.filters = None
         self.callback = None
+        self.logins = []
 
-    def subscribe(self, event_type, callback, attribute_filters):
+    async def exchange(self, command, /, *args, deadline=None, **kwargs):
+        """Resolve a command name the way RadioSession.exchange would."""
+        return await getattr(self.commands, command)(*args, **kwargs)
+
+    def contact_by_prefix(self, prefix):
+        """Resolve the one contact this scripted radio knows about."""
+        return self.contact
+
+    async def login(self, contact, password):
+        """Record the login the refresh performs before asking for a version."""
+        self.logins.append((contact, password))
+        return True
+
+    def subscribe(self, event_type, callback, *, attribute_filters=None):
         self.listener_registered = True
         self.filters = attribute_filters
         self.callback = callback
 
-        dispatcher = self
+        def unsubscribe():
+            self.listener_registered = False
+            self.callback = None
 
-        class Subscription:
-            def unsubscribe(self):
-                dispatcher.listener_registered = False
-                dispatcher.callback = None
-
-        return Subscription()
+        return unsubscribe
 
     def dispatch_events(self):
         for event in self.events:
@@ -68,32 +88,26 @@ def _event(prefix, text, event_type=_EventType.CONTACT_MSG_RECV):
     )
 
 
-def _meshcore(events, *, send_type=_EventType.MSG_SENT):
+def _session(events, *, send_type=_EventType.MSG_SENT):
     contact = {"public_key": "aabbccddeeff" + "0" * 52}
-    dispatcher = _Dispatcher(events)
+    session = _Session(events)
 
     async def send_cmd(sent_contact, command):
-        assert dispatcher.listener_registered
+        assert session.listener_registered
         assert sent_contact is contact
         assert command == "ver"
-        dispatcher.dispatch_events()
+        session.dispatch_events()
         return SimpleNamespace(type=send_type, payload={})
 
-    async def send_login_sync(sent_contact, password):
-        assert sent_contact is contact
-        assert password == "secret"
-        return True
-
-    return SimpleNamespace(
-        dispatcher=dispatcher,
-        commands=SimpleNamespace(send_cmd=send_cmd, send_login_sync=send_login_sync),
-        get_contact_by_key_prefix=lambda prefix: contact,
-    )
+    session.commands = SimpleNamespace(send_cmd=send_cmd)
+    session.contact = contact
+    return session
 
 
 def _entry(entry_id, prefix="aabbccddeeff", version="1.0.0"):
     return SimpleNamespace(
         entry_id=entry_id,
+        options={},
         data={
             "repeater_subscriptions": [
                 {
@@ -107,23 +121,26 @@ def _entry(entry_id, prefix="aabbccddeeff", version="1.0.0"):
     )
 
 
+def _coordinator(hass, entry):
+    """The coordinator the helper records a version on."""
+    return hass.data["meshcore"][entry.entry_id]
+
+
 def _hass_for(entry, device):
+    """Fake hass whose runtime holds one coordinator for the supplied entry."""
     hass = MagicMock()
-
-    def update_entry(updated_entry, *, data):
-        assert updated_entry is entry
-        updated_entry.data = data
-
-    hass.config_entries.async_update_entry.side_effect = update_entry
+    coordinator = MagicMock()
+    coordinator.set_repeater_firmware = MagicMock()
+    hass.data = {"meshcore": {entry.entry_id: coordinator}}
     registry = MagicMock()
-    registry.async_get_device.return_value = device
+    registry.async_get_device_by_identifier.return_value = device
     _MODULE.dr.async_get.return_value = registry
     return hass, registry
 
 
 @pytest.mark.asyncio
 async def test_query_registers_listener_first_and_ignores_other_repeater() -> None:
-    meshcore = _meshcore(
+    session = _session(
         [
             _event("112233445566", "wrong-version"),
             _event("aabbccddeeff", "ordinary direct message"),
@@ -131,8 +148,8 @@ async def test_query_registers_listener_first_and_ignores_other_repeater() -> No
         ]
     )
 
-    assert await query(meshcore, "aabbccddeeff") == "1.14.2 (Build: 2026-09-18)"
-    assert meshcore.dispatcher.filters == {"pubkey_prefix": "aabbccddeeff"}
+    assert await query(session, "aabbccddeeff") == "1.14.2 (Build: 2026-09-18)"
+    assert session.filters == {"pubkey_prefix": "aabbccddeeff"}
 
 
 @pytest.mark.asyncio
@@ -144,14 +161,18 @@ async def test_refresh_updates_config_and_repeater_device() -> None:
     version = await refresh(
         hass,
         entry,
-        _meshcore([_event("aabbccddeeff", "1.14.2 (Build: 2026-09-18)")]),
+        _session([_event("aabbccddeeff", "1.14.2 (Build: 2026-09-18)")]),
         "aabbccddeeff",
     )
 
     assert version == "1.14.2 (Build: 2026-09-18)"
-    assert entry.data["repeater_subscriptions"][0]["firmware_version"] == version
-    registry.async_get_device.assert_called_once_with(
-        identifiers={("meshcore", "hub-one_repeater_aabbccddeeff")}
+    # The version is runtime state, never a config-entry write (which reloads).
+    _coordinator(hass, entry).set_repeater_firmware.assert_called_once_with(
+        "aabbccddeeff", version
+    )
+    hass.config_entries.async_update_entry.assert_not_called()
+    registry.async_get_device_by_identifier.assert_called_once_with(
+        ("meshcore", "hub-one_repeater_aabbccddeeff"), "hub-one"
     )
     registry.async_update_device.assert_called_once_with("repeater-device", sw_version=version)
 
@@ -167,7 +188,7 @@ async def test_refresh_failure_preserves_known_version(send_type) -> None:
         await refresh(
             hass,
             entry,
-            _meshcore(events, send_type=send_type),
+            _session(events, send_type=send_type),
             "aabbccddeeff",
             timeout=0.01,
         )
@@ -186,7 +207,7 @@ async def test_error_reply_is_not_persisted() -> None:
         await refresh(
             hass,
             entry,
-            _meshcore([_event("aabbccddeeff", "Error: not logged in")]),
+            _session([_event("aabbccddeeff", "Error: not logged in")]),
             "aabbccddeeff",
         )
 
@@ -204,7 +225,7 @@ async def test_missing_device_registry_entry_does_not_update_config() -> None:
         await refresh(
             hass,
             entry,
-            _meshcore(
+            _session(
                 [_event("aabbccddeeff", "1.14.2 (Build: 2026-09-18)")]
             ),
             "aabbccddeeff",
@@ -219,26 +240,19 @@ async def test_missing_device_registry_entry_does_not_update_config() -> None:
 async def test_cancellation_removes_response_listener() -> None:
     listener_removed = asyncio.Event()
 
-    class BlockingDispatcher:
-        def subscribe(self, event_type, callback, attribute_filters):
-            class Subscription:
-                def unsubscribe(self):
-                    listener_removed.set()
-
-            return Subscription()
-
     send_started = asyncio.Event()
 
     async def send_cmd(contact, command):
         send_started.set()
         await asyncio.Future()
 
-    meshcore = SimpleNamespace(
-        dispatcher=BlockingDispatcher(),
-        commands=SimpleNamespace(send_cmd=send_cmd),
-        get_contact_by_key_prefix=lambda prefix: {"public_key": "aabbccddeeff" + "0" * 52},
+    session = StubSession(
+        SimpleNamespace(send_cmd=send_cmd),
+        connected=True,
+        subscribe=lambda *a, **kw: listener_removed.set,
+        contact_by_prefix=lambda prefix: {"public_key": "aabbccddeeff" + "0" * 52},
     )
-    task = asyncio.create_task(query(meshcore, "aabbccddeeff"))
+    task = asyncio.create_task(query(session, "aabbccddeeff"))
     await send_started.wait()
 
     task.cancel()
@@ -254,30 +268,24 @@ async def test_concurrent_refresh_for_same_repeater_is_rejected() -> None:
     hass, _ = _hass_for(entry, SimpleNamespace(id="target-device"))
     send_started = asyncio.Event()
 
-    class BlockingDispatcher:
-        def subscribe(self, event_type, callback, attribute_filters):
-            return SimpleNamespace(unsubscribe=lambda: None)
-
-    async def send_login_sync(contact, password):
+    async def login(contact, password):
         return True
 
     async def send_cmd(contact, command):
         send_started.set()
         await asyncio.Future()
 
-    meshcore = SimpleNamespace(
-        dispatcher=BlockingDispatcher(),
-        commands=SimpleNamespace(
-            send_login_sync=send_login_sync, send_cmd=send_cmd
-        ),
-        get_contact_by_key_prefix=lambda prefix: {
-            "public_key": "aabbccddeeff" + "0" * 52
-        },
+    session = StubSession(
+        SimpleNamespace(send_cmd=send_cmd),
+        connected=True,
+        subscribe=lambda *a, **kw: (lambda: None),
+        login=login,
+        contact_by_prefix=lambda prefix: {"public_key": "aabbccddeeff" + "0" * 52},
     )
-    first = asyncio.create_task(refresh(hass, entry, meshcore, "aabbccddeeff"))
+    first = asyncio.create_task(refresh(hass, entry, session, "aabbccddeeff"))
     await send_started.wait()
     with pytest.raises(RefreshError, match="already in progress"):
-        await refresh(hass, entry, meshcore, "aabbccddeeff")
+        await refresh(hass, entry, session, "aabbccddeeff")
     first.cancel()
     with pytest.raises(asyncio.CancelledError):
         await first
@@ -292,14 +300,14 @@ async def test_refresh_targets_only_supplied_hub_entry() -> None:
     await refresh(
         hass,
         target,
-        _meshcore([_event("aabbccddeeff", "1.14.2 (Build: 2026-09-18)")]),
+        _session([_event("aabbccddeeff", "1.14.2 (Build: 2026-09-18)")]),
         "aabbccddeeff",
     )
 
-    assert target.data["repeater_subscriptions"][0]["firmware_version"] == (
-        "1.14.2 (Build: 2026-09-18)"
+    _coordinator(hass, target).set_repeater_firmware.assert_called_once_with(
+        "aabbccddeeff", "1.14.2 (Build: 2026-09-18)"
     )
     assert other.data["repeater_subscriptions"][0]["firmware_version"] == "9.9.9"
-    registry.async_get_device.assert_called_once_with(
-        identifiers={("meshcore", "hub-one_repeater_aabbccddeeff")}
+    registry.async_get_device_by_identifier.assert_called_once_with(
+        ("meshcore", "hub-one_repeater_aabbccddeeff"), "hub-one"
     )

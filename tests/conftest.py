@@ -9,12 +9,14 @@ _MOCKS = [
     "homeassistant.components.http",
     "homeassistant.config_entries",
     "homeassistant.const",
+    "homeassistant.exceptions",
     "homeassistant.core",
     "homeassistant.helpers",
     "homeassistant.helpers.config_validation",
     "homeassistant.helpers.entity_registry",
     "homeassistant.helpers.service",
     "homeassistant.helpers.storage",
+    "homeassistant.helpers.typing",
     "homeassistant.helpers.device_registry",
     "homeassistant.helpers.entity",
     "homeassistant.helpers.update_coordinator",
@@ -27,15 +29,23 @@ _MOCKS = [
     "custom_components.meshcore",
     "custom_components.meshcore.const",
     "custom_components.meshcore.coordinator",
-    "custom_components.meshcore.meshcore_api",
+    "custom_components.meshcore.radio",
     "custom_components.meshcore.utils",
     "custom_components.meshcore.mqtt_uploader",
     "custom_components.meshcore.binary_sensor",
+    "custom_components.meshcore.traffic",
 ]
 
 for _mod in _MOCKS:
     if _mod not in sys.modules:
         sys.modules[_mod] = MagicMock()
+
+
+# Production code catches this, so it must be a real exception class rather
+# than the MagicMock attribute the stub would otherwise hand out.
+sys.modules["homeassistant.exceptions"].HomeAssistantError = type(
+    "HomeAssistantError", (Exception,), {}
+)
 
 
 def _async_register_admin_service(
@@ -55,3 +65,10 @@ def _async_register_admin_service(
 sys.modules[
     "homeassistant.helpers.service"
 ].async_register_admin_service = _async_register_admin_service
+
+
+# events.py is the only module that puts anything on the HA bus, so it is loaded
+# for real: a MagicMock stub would swallow the events these tests assert on.
+from tests.support.modules import load_module  # noqa: E402
+
+load_module("events")

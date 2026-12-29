@@ -16,13 +16,14 @@ tests match that validated behavior:
     flood contacts, and issues ``send_trace(0, tag, 0, bytes)`` with a
     round-trip 1-byte-hash path.
 """
-import asyncio
 import importlib.util
 import os
 import sys
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+
+from tests.support.session import open_transaction
 
 
 # ─── Module loading ────────────────────────────────────────────────────
@@ -75,6 +76,62 @@ class _Event:
         self.attributes = attributes or {}
 
 
+class _FakeSession:
+    """Deliver scripted events and run commands without the real gate.
+
+    A scripted ``None`` stands for "this event never arrives", which the
+    session's filtered wait reports exactly as it reports a timeout.
+    """
+
+    def __init__(self, events, commands=None, contacts=None, **attributes):
+        self.events = events
+        self.commands = commands
+        self.contacts = contacts or {}
+        self.connected = True
+        self.__dict__.update(attributes)
+
+    def subscribe(self, event_type, handler, *, attribute_filters=None):
+        """Resolve the caller's waiter straight away and return its remover."""
+        if event_type in self.events:
+            handler(self.events[event_type])
+        return lambda: None
+
+    async def exchange(self, command, /, *args, deadline=None, **kwargs):
+        """Resolve a command name the way RadioSession.exchange would."""
+        fn = getattr(self.commands, command) if isinstance(command, str) else command
+        return await fn(*args, **kwargs)
+
+    def contact_by_prefix(self, prefix):
+        """Resolve a contact by public-key prefix, as the session does."""
+        return next(
+            (c for key, c in self.contacts.items() if key.startswith(prefix)), None
+        )
+
+    def contact_by_name(self, name):
+        """Resolve a contact by advertised name, as the session does."""
+        return next(
+            (c for c in self.contacts.values() if c.get("adv_name") == name), None
+        )
+
+    def transaction(self):
+        """Stand in for the exchange-lock transaction, which owns no state here."""
+        return open_transaction()
+
+    async def wait_for(self, event_type, attribute_filters, timeout):
+        """Return the scripted event for this type, or None for a timeout."""
+        return self.events.get(event_type)
+
+    async def path_discovery(
+        self, contact, *, identity=None, min_timeout=0.0, max_timeout=None
+    ):
+        """Send the discovery frame and pair it with the scripted response."""
+        destination = bytes.fromhex(str(contact.get("public_key") or ""))[:32]
+        sent = await self.commands.send(
+            b"\x34\x00" + destination, [_ET.MSG_SENT, _ET.ERROR]
+        )
+        return sent, self.events.get(_ET.PATH_RESPONSE)
+
+
 def _build_coordinator(
     *,
     contacts_dict=None,          # dict[pubkey→contact] for both get_all_contacts and by-prefix lookup
@@ -91,11 +148,6 @@ def _build_coordinator(
 ):
     """Build a MagicMock coordinator matching the new ws_trace-aligned service logic."""
     coord = MagicMock()
-    coord.api = MagicMock()
-    coord.api.connected = connected
-    coord.api.self_info = (
-        self_info if self_info is not None else {"suggested_timeout": 1000}
-    )
     coord.max_channels = max_channels
     coord._channel_info = channel_info or {}
 
@@ -117,44 +169,26 @@ def _build_coordinator(
         return None
     coord.get_contact_by_prefix = MagicMock(side_effect=_by_prefix)
 
-    mesh_core = MagicMock()
-    mesh_core.contacts = contacts_dict or {}
-
-    # Legacy _resolve_contact fallbacks (not normally hit when
-    # coordinator.get_contact_by_prefix resolves first).
-    def _by_sdk_prefix(prefix):
-        return _by_prefix(prefix)
-    def _by_name(name):
-        for c in all_list:
-            if c.get("adv_name") == name:
-                return c
-        return None
-    mesh_core.get_contact_by_key_prefix = MagicMock(side_effect=_by_sdk_prefix)
-    mesh_core.get_contact_by_name = MagicMock(side_effect=_by_name)
-
-    mesh_core.commands = MagicMock()
-    mesh_core.commands.send_trace = AsyncMock(return_value=trace_send_event)
+    commands = MagicMock()
+    commands.send_trace = AsyncMock(return_value=trace_send_event)
 
     # commands.send is used for PATH_REQ (flood contacts).
     if path_send_exc is not None:
-        mesh_core.commands.send = AsyncMock(side_effect=path_send_exc)
+        commands.send = AsyncMock(side_effect=path_send_exc)
     else:
-        mesh_core.commands.send = AsyncMock(return_value=path_send_event)
+        commands.send = AsyncMock(return_value=path_send_event)
 
-    # dispatcher.wait_for_event dispatches by event type:
-    #   PATH_RESPONSE → path_response_event (via pre-registered task)
-    #   TRACE_DATA    → trace_event
-    async def _wait_for_event(event_type, attribute_filters=None, timeout=None):
-        if event_type == _ET.PATH_RESPONSE:
-            return path_response_event
-        if event_type == _ET.TRACE_DATA:
-            return trace_event
-        return None
-
-    mesh_core.dispatcher = MagicMock()
-    mesh_core.dispatcher.wait_for_event = AsyncMock(side_effect=_wait_for_event)
-
-    coord.api.mesh_core = mesh_core
+    # The session's own contact lookups are the _resolve_contact fallback
+    # (not normally hit when coordinator.get_contact_by_prefix resolves first).
+    coord.api = _FakeSession(
+        {_ET.PATH_RESPONSE: path_response_event, _ET.TRACE_DATA: trace_event},
+        commands=commands,
+        contacts=contacts_dict or {},
+        connected=connected,
+        self_info=(
+            self_info if self_info is not None else {"suggested_timeout": 1000}
+        ),
+    )
 
     coord._discovered_contacts = {}
     return coord
@@ -420,11 +454,11 @@ async def test_trace_happy_path_returns_structured_response(monkeypatch):
     assert isinstance(t["round_trip_ms"], int)
 
     # send_trace(0, tag, flags=0, bytes.fromhex("aabbabbbaa"))
-    sent_call = coord.api.mesh_core.commands.send_trace.call_args
+    sent_call = coord.api.commands.send_trace.call_args
     assert sent_call.args == (0, 42, 0, bytes.fromhex("aabbabbbaa"))
 
     # No path discovery on a non-flood contact.
-    coord.api.mesh_core.commands.send.assert_not_called()
+    coord.api.commands.send.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -480,12 +514,12 @@ async def test_trace_flood_contact_runs_path_discovery_then_traces(monkeypatch):
     assert response["trace"]["final_snr"] == -3.5
 
     # PATH_REQ was sent as b"\x34\x00" + pubkey bytes, awaiting MSG_SENT/ERROR.
-    path_call = coord.api.mesh_core.commands.send.call_args
+    path_call = coord.api.commands.send.call_args
     assert path_call.args[0] == b"\x34\x00" + bytes.fromhex(pubkey)
     assert path_call.args[1] == [_ET.MSG_SENT, _ET.ERROR]
 
     # send_trace used the discovered path, truncated to 1-byte hashes.
-    sent_call = coord.api.mesh_core.commands.send_trace.call_args
+    sent_call = coord.api.commands.send_trace.call_args
     assert sent_call.args == (0, 99, 0, bytes.fromhex("aabbabbbaa"))
 
 
@@ -515,7 +549,7 @@ async def test_trace_path_discovery_timeout_returns_structured_error():
 
     response = await handler(_call({ATTR_PUBKEY_PREFIX: "abcdef"}))
     assert response == {"trace": None, "error": "path_discovery_timeout"}
-    coord.api.mesh_core.commands.send_trace.assert_not_called()
+    coord.api.commands.send_trace.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -547,7 +581,7 @@ async def test_trace_path_discovery_rejected_surfaces_reason():
     assert response["trace"] is None
     assert response["error"] == "path_discovery_rejected"
     assert response["reason"] == "ERR_CODE_NOT_FOUND"
-    coord.api.mesh_core.commands.send_trace.assert_not_called()
+    coord.api.commands.send_trace.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -574,7 +608,7 @@ async def test_trace_path_discovery_send_returns_none_is_failed():
     response = await handler(_call({ATTR_PUBKEY_PREFIX: "abcdef"}))
     assert response["trace"] is None
     assert response["error"] == "path_discovery_failed"
-    coord.api.mesh_core.commands.send_trace.assert_not_called()
+    coord.api.commands.send_trace.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -600,7 +634,7 @@ async def test_trace_path_discovery_send_raises_is_failed():
 
     response = await handler(_call({ATTR_PUBKEY_PREFIX: "abcdef"}))
     assert response == {"trace": None, "error": "path_discovery_failed"}
-    coord.api.mesh_core.commands.send_trace.assert_not_called()
+    coord.api.commands.send_trace.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -634,7 +668,7 @@ async def test_trace_path_discovery_malformed_response():
     assert response["trace"] is None
     assert response["error"] == "path_discovery_failed"
     assert response.get("reason") == "malformed_path_response"
-    coord.api.mesh_core.commands.send_trace.assert_not_called()
+    coord.api.commands.send_trace.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -657,8 +691,8 @@ async def test_trace_contact_not_on_device_short_circuits():
 
     response = await handler(_call({ATTR_PUBKEY_PREFIX: "abcdef"}))
     assert response == {"trace": None, "error": "contact_not_on_device"}
-    coord.api.mesh_core.commands.send.assert_not_called()
-    coord.api.mesh_core.commands.send_trace.assert_not_called()
+    coord.api.commands.send.assert_not_called()
+    coord.api.commands.send_trace.assert_not_called()
 
 
 @pytest.mark.asyncio

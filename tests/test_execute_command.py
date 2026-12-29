@@ -14,6 +14,8 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from tests.support.session import StubSession
+
 
 # ─── Module loading ────────────────────────────────────────────────────
 # Patch meshcore.events.EventType with the members services.py references.
@@ -65,25 +67,18 @@ class _Event:
 def _build_coordinator(command_name, return_value, contact=None):
     """Coordinator with a single mocked SDK command and optional contact lookup."""
     coord = MagicMock()
-    coord.api = MagicMock()
-    coord.api.connected = True
-    coord.api.self_info = {"suggested_timeout": 1000}
+    commands = MagicMock()
+    setattr(commands, command_name, AsyncMock(return_value=return_value))
 
-    mesh_core = MagicMock()
-    mesh_core.commands = MagicMock()
-    setattr(
-        mesh_core.commands,
-        command_name,
-        AsyncMock(return_value=return_value),
+    # Contact lookup for "contact"-typed params. _resolve_contact tries the
+    # prefix lookup first; returning the contact short-circuits the rest.
+    coord.api = StubSession(
+        commands,
+        connected=True,
+        self_info={"suggested_timeout": 1000},
+        contact_by_prefix=MagicMock(return_value=contact),
+        contact_by_name=MagicMock(return_value=None),
     )
-
-    # Contact lookup for "contact"-typed params. _resolve_contact tries
-    # mesh_core.get_contact_by_key_prefix first; returning the contact short-
-    # circuits the rest.
-    mesh_core.get_contact_by_key_prefix = MagicMock(return_value=contact)
-    mesh_core.get_contact_by_name = MagicMock(return_value=None)
-
-    coord.api.mesh_core = mesh_core
     coord._discovered_contacts = {}
     return coord
 
@@ -115,22 +110,51 @@ def _call(command):
 async def test_event_payload_returned_as_dict():
     """Regression: Event with .payload dict still flows through unchanged."""
     payload = {"status": "ok", "value": 42}
-    coord = _build_coordinator("reboot", _Event(_ET.MSG_SENT, payload))
+    coord = _build_coordinator("get_time", _Event(_ET.MSG_SENT, payload))
     handler = await _get_execute_handler(coord)
 
-    result = await handler(_call("reboot"))
+    result = await handler(_call("get_time"))
 
     assert result == payload
+
+
+@pytest.mark.asyncio
+async def test_event_with_empty_payload_still_returns_a_dict():
+    """A timed-out login or a bare OK must not surface as None (HA rejects it)."""
+    coord = _build_coordinator("send_login_sync", _Event(_ET.MSG_SENT, {}))
+    handler = await _get_execute_handler(coord)
+
+    result = await handler(_call("send_login_sync"))
+
+    assert isinstance(result, dict)
+    assert result["command"] == "send_login_sync"
+
+
+@pytest.mark.asyncio
+async def test_sdk_exception_returns_an_error_dict(monkeypatch):
+    """A command that raises inside the SDK reports the failure instead of None."""
+    monkeypatch.setitem(async_setup_services.__globals__, "HomeAssistantError", RuntimeError)
+    coord = _build_coordinator("get_time", None)
+    coord.api.commands.get_time = AsyncMock(
+        side_effect=ValueError("Invalid public key hex string: abc")
+    )
+    handler = await _get_execute_handler(coord)
+
+    result = await handler(_call("get_time"))
+
+    assert result["error"] == "exception"
+    assert result["command"] == "get_time"
+    assert "Invalid public key" in result["detail"]
 
 
 @pytest.mark.asyncio
 async def test_event_with_bytes_in_payload_is_hex_encoded():
     """Bytes inside an Event payload are converted to hex strings."""
     payload = {"key": b"\x01\x02\xff", "name": "node"}
-    coord = _build_coordinator("reboot", _Event(_ET.MSG_SENT, payload))
+    coord = _build_coordinator("get_time", _Event(_ET.MSG_SENT, payload))
     handler = await _get_execute_handler(coord)
 
-    result = await handler(_call("reboot"))
+    result = await handler(_call("get_time"))
 
     assert result == {"key": "0102ff", "name": "node"}
 
@@ -229,18 +253,6 @@ async def test_none_response_returns_structured_error():
 
 
 @pytest.mark.asyncio
-async def test_empty_event_payload_returns_none():
-    """Regression: Event with empty-dict payload preserves the original
-    implicit-None return so callers that don't expect data aren't surprised."""
-    coord = _build_coordinator("reboot", _Event(_ET.MSG_SENT, {}))
-    handler = await _get_execute_handler(coord)
-
-    result = await handler(_call("reboot"))
-
-    assert result is None
-
-
-@pytest.mark.asyncio
 async def test_short_pubkey_prefix_returns_clear_error():
     """A too-short contact prefix returns a structured error, not silent None."""
     coord = _build_coordinator("req_status_sync", return_value=None, contact=None)
@@ -270,13 +282,13 @@ async def test_queue_commands_blocked_when_consumption_disabled(command):
     command_name = "send" if command.startswith("send") else "get_msg"
     coord = _build_coordinator(command_name, _Event("ok", {}))
     if command_name == "send":
-        coord.api.mesh_core.commands.send.__signature__ = inspect.Signature([
+        coord.api.commands.send.__signature__ = inspect.Signature([
             inspect.Parameter("data", inspect.Parameter.POSITIONAL_OR_KEYWORD),
         ])
     coord.consume_incoming_messages = False
     handler = await _get_execute_handler(coord)
     assert await handler(_call(command)) == {"error": "Incoming message consumption is disabled"}
-    getattr(coord.api.mesh_core.commands, command_name).assert_not_awaited()
+    getattr(coord.api.commands, command_name).assert_not_awaited()
 
 
 @pytest.mark.parametrize("command_name,command", [
@@ -289,7 +301,7 @@ async def test_non_queue_commands_work_when_consumption_disabled(command_name, c
     coord.consume_incoming_messages = False
     handler = await _get_execute_handler(coord)
     assert await handler(_call(command)) == {"sent": True}
-    getattr(coord.api.mesh_core.commands, command_name).assert_awaited_once()
+    getattr(coord.api.commands, command_name).assert_awaited_once()
 
 
 async def test_get_msg_still_available_when_enabled():
@@ -297,4 +309,4 @@ async def test_get_msg_still_available_when_enabled():
     coord.consume_incoming_messages = True
     handler = await _get_execute_handler(coord)
     await handler(_call("get_msg"))
-    coord.api.mesh_core.commands.get_msg.assert_awaited_once()
+    coord.api.commands.get_msg.assert_awaited_once()
